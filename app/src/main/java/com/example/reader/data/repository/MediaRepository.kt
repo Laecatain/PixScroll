@@ -16,6 +16,7 @@ import com.example.reader.data.model.MediaFolder
 import com.example.reader.data.model.MediaItem
 import com.example.reader.util.DimensionRecord
 import com.example.reader.util.FolderCache
+import com.example.reader.util.FolderTimeIndex
 import com.example.reader.util.MediaDimensionsCache
 import com.example.reader.util.MediaTreeScanner
 import com.example.reader.util.OsFileStat
@@ -496,7 +497,12 @@ class AndroidMediaRepository(
         }.sortedWith(
             when (sortMode) {
                 SortMode.NAME -> compareBy<MediaFolder> { it.folderName.lowercase() }
-                SortMode.DATE -> compareByDescending<MediaFolder> { folderMap[it.id]?.maxDate ?: 0L }
+                // 时间排序：优先用「文件时间索引」（用户改 mtime 后能反映出来），缺失时回退到媒体库时间
+                SortMode.DATE -> compareByDescending<MediaFolder> { folder ->
+                    FolderTimeIndex.peek(folder.folderPath)?.maxSec
+                        ?: folderMap[folder.id]?.maxDate
+                        ?: 0L
+                }.thenBy { it.folderName }
                 SortMode.SIZE -> compareByDescending<MediaFolder> { it.mediaCount }
             }.let { if (sortOrder == SortOrder.ASC) it.reversed() else it }
         )

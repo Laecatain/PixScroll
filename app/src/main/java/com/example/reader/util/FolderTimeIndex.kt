@@ -140,6 +140,15 @@ object FolderTimeIndex {
         }
     }
 
+    /** 标记一次"重建已完成但无变化"，避免 TTL 过期后反复全量扫描。 */
+    fun markRebuilt(rebuiltAtSec: Long = nowSec()) {
+        synchronized(lock) {
+            this.rebuiltAtSec = rebuiltAtSec
+            dirty = true
+            revision++
+        }
+    }
+
     /** 清空内存状态（测试与"索引重建失败"场景使用）。 */
     fun clear() {
         synchronized(lock) {
