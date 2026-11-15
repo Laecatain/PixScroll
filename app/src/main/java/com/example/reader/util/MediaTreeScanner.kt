@@ -55,6 +55,9 @@ object MediaTreeScanner {
         val out = ArrayList<MediaFileInfo>()
         val rootStat = stat(rootPath) ?: return out
         if (!rootStat.isDirectory) return out
+        // 与旧 walkTopDown 的 onEnter 对齐：根目录本身是隐藏目录/排除目录时，整棵跳过
+        val rootName = File(rootPath).name
+        if (rootName.startsWith(".") || rootName in excludedDirs) return out
 
         val dirStack = ArrayDeque<String>()
         val depthStack = ArrayDeque<Int>()

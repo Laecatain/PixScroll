@@ -95,6 +95,18 @@ class MediaTreeScannerEquivalenceTest {
     }
 
     @Test
+    fun `matches legacy walk when the root itself is hidden or excluded`() {
+        val hiddenRoot = File(tmp.root, ".hiddenroot").apply { mkdirs() }
+        file(hiddenRoot, "a.jpg")
+
+        val excludedRoot = File(tmp.root, "Android").apply { mkdirs() }
+        file(excludedRoot, "b.jpg")
+
+        assertEquals(legacyWalk(hiddenRoot), newWalk(hiddenRoot))
+        assertEquals(legacyWalk(excludedRoot), newWalk(excludedRoot))
+    }
+
+    @Test
     fun `matches legacy walk for hidden media files`() {
         val root = tmp.newFolder()
         file(root, ".weird.jpg")

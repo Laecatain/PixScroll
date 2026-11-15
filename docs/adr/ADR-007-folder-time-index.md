@@ -15,6 +15,7 @@ Accepted (2026-11-15, v7) — 已实现；§4–§19 为演进历史，最终方
 4. **重扫安全阀**：`RescanDeduper` 对同一路径 5 分钟内只提交一次（防观察者回环），单次提交带上限（打开 500 / 刷新 2000），并按 200 分片，避免 Binder 事务过大。
 5. **遍历**：`MediaTreeScanner` 用单次 `Os.stat`，与旧 `walkTopDown` 的结果集合由 `MediaTreeScannerEquivalenceTest` 逐字节校验。
 6. 早期的 `FolderTimeIndex` / `FolderTimeRebuilder`（"绕过媒体库自建索引"）已删除，不再参与运行时。
+7. **已知未解决**：§1 问题 #3「`folders_cache.json` 头部缺排序键」**未修**——冷启动仍按缓存里的旧顺序显示，直到一次完整扫描完成。`sortTimeSec` 已落盘但目前不参与冷启动重排（仅作为 `getAllFolders` 内部的排序载体）。
 
 ## 1. 概述 (Summary)
 

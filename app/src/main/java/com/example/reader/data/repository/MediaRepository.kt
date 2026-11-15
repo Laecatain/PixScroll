@@ -557,10 +557,14 @@ class AndroidMediaRepository(
 
         // 文件时间被改过（文件管理器/MT 管理器），而媒体库还没更新：
         // 只把这些文件交给 MediaScanner 重扫，媒体库更新后由 ContentObserver 触发重排。
-        submitRescan(scan.staleTimePaths, MAX_SCAN_PER_FOLDER_OPEN)
+        // 单次打开文件夹的全局预算（不是每个来源各 500）
+        var scanBudget = MAX_SCAN_PER_FOLDER_OPEN
+        scanBudget -= submitRescan(scan.staleTimePaths, scanBudget)
 
         // 已删除/改名的条目：按文件重扫，让媒体库把这些行清掉（旧的"扫目录"是无效调用）
-        submitRescan(staleItems.map { it.folderPath }, MAX_SCAN_PER_FOLDER_OPEN)
+        if (scanBudget > 0) {
+            submitRescan(staleItems.map { it.folderPath }, scanBudget)
+        }
 
         // 合并：过滤过期 + 追加未索引文件
         val stalePaths = staleItems.map { it.folderPath }.toSet()
@@ -668,7 +672,10 @@ class AndroidMediaRepository(
 
     override suspend fun rescanStaleFileTimes(folders: List<MediaFolder>): Int = withContext(Dispatchers.IO) {
         var submitted = 0
+        // 全局预算：整次手动刷新最多提交 MAX_SCAN_PER_MANUAL_REFRESH 个文件
+        var budget = MAX_SCAN_PER_MANUAL_REFRESH
         for (folder in folders) {
+            if (budget <= 0) break
             currentCoroutineContext().ensureActive()
             if (folder.folderPath.isEmpty()) continue
 
@@ -682,10 +689,9 @@ class AndroidMediaRepository(
                 stat = OsFileStat::stat,
                 maxDepth = 1
             )
-            submitted += submitRescan(
-                findStaleTimePaths(dbTimes, files),
-                MAX_SCAN_PER_MANUAL_REFRESH
-            )
+            val claimed = submitRescan(findStaleTimePaths(dbTimes, files), budget)
+            submitted += claimed
+            budget -= claimed
         }
         Log.i("MediaRepo", "rescanStaleFileTimes: 提交 ${submitted} 个文件")
         submitted
