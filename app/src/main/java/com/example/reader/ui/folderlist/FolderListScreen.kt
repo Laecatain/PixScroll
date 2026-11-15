@@ -60,9 +60,7 @@ fun FolderListScreen(
             TopAppBar(
                 title = { Text("图库") },
                 actions = {
-                    IconButton(onClick = onSearch) {
-                        Icon(Icons.Filled.Search, contentDescription = "搜索")
-                    }
+                    // 刷新放在最左边，原有的搜索/排序/设置/主题保持原位
                     IconButton(
                         onClick = { viewModel.refreshFileTimes() },
                         enabled = !viewModel.isRescanning
@@ -75,6 +73,9 @@ fun FolderListScreen(
                         } else {
                             Icon(Icons.Filled.Refresh, contentDescription = "按最新文件时间刷新排序")
                         }
+                    }
+                    IconButton(onClick = onSearch) {
+                        Icon(Icons.Filled.Search, contentDescription = "搜索")
                     }
                     Box {
                         IconButton(onClick = { showSortMenu = true }) {
