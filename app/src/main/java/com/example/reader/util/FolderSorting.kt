@@ -7,23 +7,19 @@ import com.example.reader.data.repository.SortOrder
 /**
  * 文件夹"按日期"排序时使用的键。
  *
- * 优先文件时间索引（`folder_time_index.json`，反映用户改过的文件时间）；
- * 索引里没有该文件夹时，回退到媒体库时间（[MediaFolder.sortTimeSec]）。
+ * **与旧版完全一致**：只用媒体库时间（[MediaFolder.sortTimeSec] = max(拍摄时间, 修改时间)）。
+ * 文件时间被文件管理器改过时，由 MediaScanner 重扫让媒体库自己更新，
+ * 排序逻辑本身不绕过媒体库。
  */
-fun MediaFolder.effectiveSortTime(): Long =
-    FolderTimeIndex.peek(folderPath)?.maxSec ?: sortTimeSec
+fun MediaFolder.effectiveSortTime(): Long = sortTimeSec
 
 /**
- * 首页文件夹的统一排序器。
- *
- * 仓库首次加载和"回到首页后重新应用文件时间"共用同一份逻辑，
- * 避免两处顺序不一致。
+ * 首页文件夹的统一排序器（与改造前的比较器等价）。
  */
 fun folderComparator(mode: SortMode, order: SortOrder): Comparator<MediaFolder> {
     val base: Comparator<MediaFolder> = when (mode) {
         SortMode.NAME -> compareBy { it.folderName.lowercase() }
         SortMode.DATE -> compareByDescending<MediaFolder> { it.effectiveSortTime() }
-            .thenBy { it.folderName }
         SortMode.SIZE -> compareByDescending { it.mediaCount }
     }
     return if (order == SortOrder.ASC) base.reversed() else base

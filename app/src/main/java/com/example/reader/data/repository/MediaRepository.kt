@@ -16,9 +16,7 @@ import com.example.reader.data.model.MediaFolder
 import com.example.reader.data.model.MediaItem
 import com.example.reader.util.DimensionRecord
 import com.example.reader.util.FolderCache
-import com.example.reader.util.FolderTimeEntry
-import com.example.reader.util.FolderTimeIndex
-import com.example.reader.util.FolderTimeRebuilder
+import com.example.reader.util.isFileTimeStale
 import com.example.reader.util.folderComparator
 import com.example.reader.util.MediaDimensionsCache
 import com.example.reader.util.MediaTreeScanner
@@ -76,10 +74,11 @@ interface MediaRepository {
     fun resetFolderScanLock() {}
 
     /**
-     * 手动重建「文件夹 → 最新有效时间」索引；返回时间发生变化的文件夹数。
-     * 有效时间 = 拍摄时间优先，没有 EXIF 才用文件 mtime。
+     * 检查所有文件夹里"文件时间与媒体库记录不一致"的文件，交给 MediaScanner 重扫。
+     * 目的是让媒体库尽快更新，从而让**旧版的排序逻辑**自己算出新顺序。
+     * @return 提交重扫的文件数
      */
-    suspend fun rebuildFolderTimeIndex(folders: List<MediaFolder>): Int = 0
+    suspend fun rescanStaleFileTimes(folders: List<MediaFolder>): Int = 0
 }
 
 private val IMAGE_EXTENSIONS = setOf(
@@ -523,11 +522,11 @@ class AndroidMediaRepository(
         mediaType: Int?
     ): Flow<List<MediaItem>> = flow {
         val (mediaStoreItems, folderPath) = queryMediaStoreItems(parentId, sortMode, sortOrder, mediaType)
-        // 路径 → 拍摄时间（0 表示没有 EXIF）：补漏遍历用它来决定"这个文件的有效时间"
-        val knownDateTaken: Map<String, Long> = mediaStoreItems
+        // 路径 → 媒体库条目：补漏遍历用它跳过已索引文件，并比对"库里时间"与"文件时间"
+        val knownItems: Map<String, MediaItem> = mediaStoreItems
             .asSequence()
             .filter { it.folderPath.isNotEmpty() }
-            .associate { it.folderPath to it.dateTaken }
+            .associateBy { it.folderPath }
 
         // Phase 1: 立即发射全部 MediaStore 结果（含可能过期的条目），不做任何同步 IO
         emit(mediaStoreItems)
@@ -545,35 +544,24 @@ class AndroidMediaRepository(
                 }
             }
             val scanDeferred = async {
-                findUnindexedFiles(rootPath, knownDateTaken, cacheDir, mediaType)
+                findUnindexedFiles(rootPath, knownItems, cacheDir, mediaType)
             }
             staleDeferred.await() to scanDeferred.await()
         }
         val unindexedItems = scan.items
 
-        // 打开文件夹本来就要遍历整个目录：顺手把「该文件夹最新的文件时间」写进索引。
-        // 只有遍历完整结束时才写（取消/权限异常导致的部分结果不可信）。
-        if (scan.completed && scan.scannedCount > 0 && scan.maxModifiedSec > 0) {
-            FolderTimeIndex.replace(
-                FolderTimeEntry(
-                    path = rootPath,
-                    maxSec = scan.maxModifiedSec,
-                    minSec = scan.minModifiedSec,
-                    count = scan.scannedCount,
-                    folderId = parentId,
-                    computedAtSec = System.currentTimeMillis() / 1000L
-                )
-            )
-            FolderTimeIndex.flush(cacheDir)
+        // 文件时间被改过（文件管理器/MT 管理器），而媒体库还没更新：
+        // 只把这些文件交给 MediaScanner 重扫，媒体库更新后由 ContentObserver 触发重排。
+        if (scan.staleTimePaths.isNotEmpty()) {
+            Log.i("MediaRepo", "发现 ${scan.staleTimePaths.size} 个文件时间与媒体库不一致，触发重扫")
+            MediaScannerConnection.scanFile(context, scan.staleTimePaths.toTypedArray(), null, null)
         }
 
-        // 触发 MediaScanner 重新索引过期文件所在目录
-        val staleDirs = staleItems.map { it.folderPath.substringBeforeLast("/") }.distinct()
-        if (staleDirs.isNotEmpty()) {
-            Log.w("MediaRepo", "发现 ${staleDirs.size} 个过期目录，触发 MediaScanner")
-            for (dir in staleDirs) {
-                MediaScannerConnection.scanFile(context, arrayOf(dir), null, null)
-            }
+        // 已删除/改名的条目：按文件重扫，让媒体库把这些行清掉（旧的"扫目录"是无效调用）
+        val staleFiles = staleItems.map { it.folderPath }.filter { it.isNotEmpty() }
+        if (staleFiles.isNotEmpty()) {
+            Log.w("MediaRepo", "发现 ${staleFiles.size} 个过期条目，触发 MediaScanner")
+            MediaScannerConnection.scanFile(context, staleFiles.toTypedArray(), null, null)
         }
 
         // 合并：过滤过期 + 追加未索引文件
@@ -665,38 +653,53 @@ class AndroidMediaRepository(
 
     // ─── 内部方法 ───
 
-    override suspend fun rebuildFolderTimeIndex(folders: List<MediaFolder>): Int {
-        val refs = folders.asSequence()
-            .filter { it.folderPath.isNotEmpty() }
-            .map { FolderTimeRebuilder.FolderRef(it.id, it.folderPath) }
-            .toList()
-        if (refs.isEmpty()) return 0
-        return FolderTimeRebuilder.rebuild(
-            folders = refs,
-            cacheDir = cacheDir,
-            dateTaken = { folderId -> queryDateTakenByPath(folderId) }
-        )
+    override suspend fun rescanStaleFileTimes(folders: List<MediaFolder>): Int = withContext(Dispatchers.IO) {
+        var submitted = 0
+        for (folder in folders) {
+            currentCoroutineContext().ensureActive()
+            if (folder.folderPath.isEmpty()) continue
+
+            val dbTimes = queryDateModifiedByPath(folder.id)
+            if (dbTimes.isEmpty()) continue
+
+            val files = MediaTreeScanner.scan(
+                rootPath = folder.folderPath,
+                mediaExtensions = ALL_MEDIA_EXTENSIONS,
+                excludedDirs = EXCLUDED_DIRS,
+                stat = OsFileStat::stat,
+                maxDepth = 1
+            )
+            val stale = files.asSequence()
+                .filter { info -> dbTimes[info.path]?.let { isFileTimeStale(it, info.modifiedSec) } == true }
+                .map { it.path }
+                .toList()
+            if (stale.isNotEmpty()) {
+                submitted += stale.size
+                MediaScannerConnection.scanFile(context, stale.toTypedArray(), null, null)
+            }
+        }
+        Log.i("MediaRepo", "rescanStaleFileTimes: 提交 ${submitted} 个文件")
+        submitted
     }
 
-    /** 某目录直接子文件的 路径 → DATE_TAKEN（仅收录 > 0 的，即真有 EXIF 的）。 */
-    private fun queryDateTakenByPath(folderId: Long): Map<String, Long> {
+    /** 某目录直接子文件的 路径 → 媒体库 DATE_MODIFIED。 */
+    private fun queryDateModifiedByPath(folderId: Long): Map<String, Long> {
         val map = HashMap<String, Long>()
         val cursor = contentResolver.query(
             unifiedUri,
-            arrayOf(MediaStore.Files.FileColumns.DATA, MediaStore.Files.FileColumns.DATE_TAKEN),
+            arrayOf(MediaStore.Files.FileColumns.DATA, MediaStore.Files.FileColumns.DATE_MODIFIED),
             "${MediaStore.Files.FileColumns.PARENT} = ?",
             arrayOf(folderId.toString()),
             null
         )
         cursor?.use {
             val dataCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATA)
-            val takenCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
-            if (dataCol < 0 || takenCol < 0) return map
+            val modifiedCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+            if (dataCol < 0 || modifiedCol < 0) return map
             while (it.moveToNext()) {
                 val data = it.getString(dataCol) ?: continue
                 if (data.isEmpty()) continue
-                val taken = it.getLong(takenCol)
-                if (taken > 0) map[data] = taken
+                map[data] = it.getLong(modifiedCol)
             }
         }
         return map
@@ -874,19 +877,16 @@ class AndroidMediaRepository(
         return items
     }
 
-    /** 打开文件夹时一次遍历的结果：补漏条目 + 该目录子树的时间聚合。 */
+    /** 打开文件夹时一次遍历的结果：补漏条目 + 需要重扫的文件。 */
     private data class FolderScanResult(
         val items: List<MediaItem>,
-        val maxModifiedSec: Long,
-        val minModifiedSec: Long,
-        val scannedCount: Int,
-        /** 遍历是否完整结束（被取消/权限异常时为 false，此时不得写入时间索引） */
-        val completed: Boolean
+        /** 文件实际 mtime 与媒体库记录不一致的路径（需要交给 MediaScanner 重扫） */
+        val staleTimePaths: List<String>
     )
 
     private suspend fun findUnindexedFiles(
         rootPath: String,
-        knownFiles: Map<String, Long>,
+        knownItems: Map<String, MediaItem>,
         cacheDir: File?,
         mediaType: Int? = null,
         preloadedCache: MutableMap<String, DimensionRecord>? = null
@@ -894,10 +894,7 @@ class AndroidMediaRepository(
         val cache = preloadedCache ?: if (cacheDir != null) MediaDimensionsCache.load(cacheDir) else null
         val recordsToSave = if (cacheDir != null) mutableMapOf<String, DimensionRecord>() else null
         val items = mutableListOf<MediaItem>()
-        var maxModifiedSec = 0L
-        var minModifiedSec = Long.MAX_VALUE
-        var scannedCount = 0
-        var completed = false
+        val staleTimePaths = mutableListOf<String>()
 
         try {
             // ADR-007 D6：单次 Os.stat 遍历（类型/大小/mtime 一次拿到），替代 walkTopDown 的多重 stat
@@ -910,18 +907,14 @@ class AndroidMediaRepository(
             for (info in files) {
                 currentCoroutineContext().ensureActive()
 
-                // 有效时间与旧版一致：有拍摄时间用拍摄时间，没有才用文件时间（用户可能用文件管理器改过）
-                val taken = knownFiles[info.path] ?: 0L
-                val effectiveSec = if (taken > 0) taken else info.modifiedSec
-
-                // 只聚合该目录的直接子文件（与媒体库 PARENT 口径一致；子目录由各自条目负责）
-                if (File(info.path).parentFile?.path == rootPath) {
-                    scannedCount++
-                    if (effectiveSec > maxModifiedSec) maxModifiedSec = effectiveSec
-                    if (effectiveSec < minModifiedSec) minModifiedSec = effectiveSec
+                val known = knownItems[info.path]
+                if (known != null) {
+                    // 已索引：只在"文件时间被改过、媒体库还没更新"时登记，稍后交给 MediaScanner
+                    if (isFileTimeStale(known.dateModified, info.modifiedSec)) {
+                        staleTimePaths.add(info.path)
+                    }
+                    continue
                 }
-
-                if (info.path in knownFiles) continue
 
                 val isVideo2 = info.extension in VIDEO_EXTENSIONS
                 val mime = estimateMimeType(info.extension)
@@ -956,7 +949,6 @@ class AndroidMediaRepository(
                     )
                 )
             }
-            completed = true
         } catch (_: SecurityException) { }
 
         if (recordsToSave != null && recordsToSave.isNotEmpty() && cache != null) {
@@ -969,10 +961,7 @@ class AndroidMediaRepository(
         } else items
         return FolderScanResult(
             items = filteredItems,
-            maxModifiedSec = maxModifiedSec,
-            minModifiedSec = if (minModifiedSec == Long.MAX_VALUE) 0L else minModifiedSec,
-            scannedCount = scannedCount,
-            completed = completed
+            staleTimePaths = staleTimePaths
         )
     }
 

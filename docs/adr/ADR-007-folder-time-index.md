@@ -401,3 +401,16 @@ object FolderTimeIndex {
 - **取消子目录传播**：文件夹时间只由**直接子文件**决定，与旧版 `PARENT` 口径完全一致；
 - 新增 `MediaTreeScannerEquivalenceTest`：在真实目录树上逐字节对比旧 `walkTopDown().maxDepth(4)` 与新扫描器的结果集合（含 `.nomedia`、隐藏目录、排除目录、深层目录），保证遍历行为无漂移；
 - 冷启动读完索引后标记 `lastAppliedTimeIndexRevision`，避免升级后用旧缓存（无 `sortTime`）按名称重排一次。
+
+## 19. 修订（v7，2026-11-15）— 放弃绕过媒体库
+
+实测反馈推翻了 v1 的前提：**媒体库最终会拿到 MT 管理器改过的时间**，问题只是"不够及时"。
+因此不再用索引替代排序键，改为"催媒体库更新"：
+
+- **排序键回到旧版公式**（`max(拍摄时间, 媒体库修改时间)`），`effectiveSortTime()` 直接返回 `sortTimeSec`；
+- **打开文件夹时**：遍历本来就要做，顺手比对"文件 mtime"与"媒体库 DATE_MODIFIED"，差超过 2 秒的登记下来，
+  交给 `MediaScannerConnection.scanFile` 重扫；媒体库更新后由 ContentObserver 触发重排；
+- **刷新按钮**：`MediaRepository.rescanStaleFileTimes` 全机比对 + 补扫（唯一的 O(N) 入口，手动触发）；
+- 修复无效调用：旧的"把目录传给 scanFile"改为**按文件路径**重扫（用于清理已删除条目）；
+- `FolderTimeIndex` / `FolderTimeRebuilder` 不再参与运行时（保留代码与测试，确认无引用后删除）；
+- 新增 `isFileTimeStale`（容差 2 秒）与对应单测。
