@@ -395,3 +395,9 @@ object FolderTimeIndex {
 - 聚合口径回到「直接子文件」（与媒体库 PARENT 一致），子目录时间由父目录传播获得；
 - `FolderTimeIndex.VERSION` 升到 2，旧版（纯 mtime）索引整份丢弃并重建；
 - 手动重建通过 `MediaRepository.rebuildFolderTimeIndex`，按文件夹查询 `DATE_TAKEN` 后与 mtime 合并。
+
+## 18. 修订（v6，2026-11-15）
+
+- **取消子目录传播**：文件夹时间只由**直接子文件**决定，与旧版 `PARENT` 口径完全一致；
+- 新增 `MediaTreeScannerEquivalenceTest`：在真实目录树上逐字节对比旧 `walkTopDown().maxDepth(4)` 与新扫描器的结果集合（含 `.nomedia`、隐藏目录、排除目录、深层目录），保证遍历行为无漂移；
+- 冷启动读完索引后标记 `lastAppliedTimeIndexRevision`，避免升级后用旧缓存（无 `sortTime`）按名称重排一次。

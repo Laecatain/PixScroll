@@ -105,7 +105,8 @@ class FolderTimeRebuilderTest {
     }
 
     @Test
-    fun `child time propagates to parent folder`() {
+    fun `parent folder only considers its own direct files`() {
+        // 与旧版口径一致：父文件夹的时间不因子目录内容而改变
         val parent = tmp.newFolder()
         touch(parent, "old.jpg", 1_000)
         val child = File(parent, "Vol01")
@@ -114,7 +115,7 @@ class FolderTimeRebuilderTest {
         rebuild(listOf(parent, child))
 
         assertEquals(5_000L, FolderTimeIndex.peek(child.absolutePath)?.maxSec)
-        assertEquals(5_000L, FolderTimeIndex.peek(parent.absolutePath)?.maxSec)
+        assertEquals(1_000L, FolderTimeIndex.peek(parent.absolutePath)?.maxSec)
     }
 
     @Test

@@ -99,6 +99,8 @@ class FolderListViewModel(
         } ?: Pair("LATEST", "EXACT_1S")
         // 文件时间索引：冷启动先把上次重建的结果读进内存，首页首帧即可按它排序
         application?.cacheDir?.let { FolderTimeIndex.load(it) }
+        // 缓存里的列表已经是按同一份索引排好的；启动时不要再用空索着重排一次
+        lastAppliedTimeIndexRevision = FolderTimeIndex.revision()
         val cached = application?.cacheDir?.let {
             FolderCache.loadFolders(it,
                 expectedFolderCoverStrategy = initCoverStrategy.first,

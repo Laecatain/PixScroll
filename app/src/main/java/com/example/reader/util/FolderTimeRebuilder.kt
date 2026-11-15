@@ -46,7 +46,6 @@ object FolderTimeRebuilder {
         dateTaken: (folderId: Long) -> Map<String, Long> = { emptyMap() }
     ): Int = withContext(Dispatchers.IO) {
         val refs = folders.filter { it.path.isNotBlank() }
-        val known = refs.map { it.path }.toSet()
 
         val directMax = LinkedHashMap<String, Long>()
         val directMin = HashMap<String, Long>()
@@ -86,19 +85,8 @@ object FolderTimeRebuilder {
             return@withContext 0
         }
 
-        // 祖先传播：/a/b/c 的最大值同时抬升 /a/b 与 /a（仅限本次已知的文件夹）
-        val aggregated = HashMap<String, Long>(directMax.size * 2)
-        aggregated.putAll(directMax)
-        for ((path, max) in directMax) {
-            var parent = File(path).parentFile?.path
-            while (parent != null) {
-                if (parent in known) {
-                    val current = aggregated[parent]
-                    if (current == null || max > current) aggregated[parent] = max
-                }
-                parent = File(parent).parentFile?.path
-            }
-        }
+        // 与旧版口径一致：文件夹的时间只由它的直接子文件决定，不做子目录传播
+        val aggregated = LinkedHashMap<String, Long>(directMax)
 
         var changed = 0
         val entries = ArrayList<FolderTimeEntry>(aggregated.size)
