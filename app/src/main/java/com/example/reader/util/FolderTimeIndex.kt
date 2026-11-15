@@ -98,9 +98,20 @@ object FolderTimeIndex {
         return map
     }
 
-    /** 覆盖写入单条（完整遍历成功后调用；允许变小，用于处理删除/改旧）。 */
+    /**
+     * 覆盖写入单条（完整遍历成功后调用；允许变小，用于处理删除/改旧）。
+     * 时间没变化时不写入、不 bump 版本，避免"每打开一次文件夹就让首页重排一次"。
+     */
     fun replace(entry: FolderTimeEntry) {
         synchronized(lock) {
+            val existing = entries[entry.path]
+            if (existing != null &&
+                existing.maxSec == entry.maxSec &&
+                existing.minSec == entry.minSec &&
+                existing.count == entry.count
+            ) {
+                return
+            }
             entries = entries + (entry.path to entry)
             dirty = true
             revision++

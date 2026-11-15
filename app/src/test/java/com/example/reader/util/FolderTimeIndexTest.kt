@@ -118,6 +118,17 @@ class FolderTimeIndexTest {
     }
 
     @Test
+    fun `replacing an identical entry does not bump revision`() {
+        FolderTimeIndex.replace(entry("/a", 100))
+        val revision = FolderTimeIndex.revision()
+
+        FolderTimeIndex.replace(entry("/a", 100))
+
+        assertEquals(revision, FolderTimeIndex.revision())
+        assertEquals(100L, FolderTimeIndex.peek("/a")?.maxSec)
+    }
+
+    @Test
     fun `replaceAll replaces the whole index`() {
         FolderTimeIndex.replaceAll(listOf(entry("/a", 1), entry("/b", 2)), rebuiltAtSec = 5L)
         FolderTimeIndex.replaceAll(listOf(entry("/c", 3)), rebuiltAtSec = 6L)
