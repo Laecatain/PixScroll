@@ -63,10 +63,10 @@ fun FolderListScreen(
                         Icon(Icons.Filled.Search, contentDescription = "搜索")
                     }
                     IconButton(
-                        onClick = { viewModel.refreshTimeIndex() },
-                        enabled = !viewModel.isRefreshingIndex
+                        onClick = { viewModel.refreshFileTimes() },
+                        enabled = !viewModel.isRescanning
                     ) {
-                        if (viewModel.isRefreshingIndex) {
+                        if (viewModel.isRescanning) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(20.dp),
                                 strokeWidth = 2.dp

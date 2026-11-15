@@ -14,3 +14,18 @@ fun isFileTimeStale(dbModifiedSec: Long, fileMtimeSec: Long, toleranceSec: Long 
     val diff = dbModifiedSec - fileMtimeSec
     return if (diff >= 0) diff > toleranceSec else -diff > toleranceSec
 }
+
+/**
+ * 从一次目录扫描结果里挑出"媒体库时间已过期"的文件路径。
+ * 纯函数，便于单测；IO 只在外层。
+ */
+fun findStaleTimePaths(
+    dbModifiedByPath: Map<String, Long>,
+    files: List<MediaFileInfo>,
+    toleranceSec: Long = 2L
+): List<String> = files.asSequence()
+    .filter { info ->
+        dbModifiedByPath[info.path]?.let { isFileTimeStale(it, info.modifiedSec, toleranceSec) } == true
+    }
+    .map { it.path }
+    .toList()

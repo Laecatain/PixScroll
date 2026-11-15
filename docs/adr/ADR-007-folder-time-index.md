@@ -2,7 +2,19 @@
 
 ## 状态
 
-Proposed (2026-11-15) — v2，已按评审意见修订（见 §14）
+Accepted (2026-11-15, v7) — 已实现；§4–§19 为演进历史，最终方案见下方「现行实现」
+
+## 0. 现行实现（v7，最终）
+
+一句话：**排序逻辑保持旧版不变，只让媒体库更快拿到被改过的文件时间。**
+
+1. 文件夹排序键与改造前完全一致：`max(拍摄时间, 媒体库 DATE_MODIFIED)`，`effectiveSortTime()` 直接返回 `sortTimeSec`。
+2. **打开文件夹时**：遍历本来就要做，顺手比较「文件 mtime」与「媒体库 DATE_MODIFIED」（`isFileTimeStale`，容差 2 秒），
+   只把不一致的文件交给 `MediaScannerConnection.scanFile` 重扫；媒体库更新后由现有 ContentObserver 触发重排。
+3. **顶栏刷新**：`MediaRepository.rescanStaleFileTimes` 全机比对 + 补扫（唯一 O(N) 入口，手动触发）；完成后 1.5 秒兜底重载一次列表。
+4. **重扫安全阀**：`RescanDeduper` 对同一路径 5 分钟内只提交一次（防观察者回环），单次提交带上限（打开 500 / 刷新 2000），并按 200 分片，避免 Binder 事务过大。
+5. **遍历**：`MediaTreeScanner` 用单次 `Os.stat`，与旧 `walkTopDown` 的结果集合由 `MediaTreeScannerEquivalenceTest` 逐字节校验。
+6. 早期的 `FolderTimeIndex` / `FolderTimeRebuilder`（"绕过媒体库自建索引"）已删除，不再参与运行时。
 
 ## 1. 概述 (Summary)
 

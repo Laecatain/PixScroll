@@ -16,6 +16,8 @@ import com.example.reader.data.model.MediaFolder
 import com.example.reader.data.model.MediaItem
 import com.example.reader.util.DimensionRecord
 import com.example.reader.util.FolderCache
+import com.example.reader.util.RescanDeduper
+import com.example.reader.util.findStaleTimePaths
 import com.example.reader.util.isFileTimeStale
 import com.example.reader.util.folderComparator
 import com.example.reader.util.MediaDimensionsCache
@@ -100,6 +102,9 @@ class AndroidMediaRepository(
     @Volatile
     private var isFolderScanRunning = false
     val searchIndex = SearchIndex()
+
+    /** 重扫去重：防止"重扫 → 通知 → 重新加载 → 再重扫"的循环。 */
+    private val rescanDeduper = RescanDeduper()
 
     private val _mediaStoreChanges = MutableSharedFlow<Unit>(
         extraBufferCapacity = 1,
@@ -552,17 +557,10 @@ class AndroidMediaRepository(
 
         // 文件时间被改过（文件管理器/MT 管理器），而媒体库还没更新：
         // 只把这些文件交给 MediaScanner 重扫，媒体库更新后由 ContentObserver 触发重排。
-        if (scan.staleTimePaths.isNotEmpty()) {
-            Log.i("MediaRepo", "发现 ${scan.staleTimePaths.size} 个文件时间与媒体库不一致，触发重扫")
-            MediaScannerConnection.scanFile(context, scan.staleTimePaths.toTypedArray(), null, null)
-        }
+        submitRescan(scan.staleTimePaths, MAX_SCAN_PER_FOLDER_OPEN)
 
         // 已删除/改名的条目：按文件重扫，让媒体库把这些行清掉（旧的"扫目录"是无效调用）
-        val staleFiles = staleItems.map { it.folderPath }.filter { it.isNotEmpty() }
-        if (staleFiles.isNotEmpty()) {
-            Log.w("MediaRepo", "发现 ${staleFiles.size} 个过期条目，触发 MediaScanner")
-            MediaScannerConnection.scanFile(context, staleFiles.toTypedArray(), null, null)
-        }
+        submitRescan(staleItems.map { it.folderPath }, MAX_SCAN_PER_FOLDER_OPEN)
 
         // 合并：过滤过期 + 追加未索引文件
         val stalePaths = staleItems.map { it.folderPath }.toSet()
@@ -651,6 +649,21 @@ class AndroidMediaRepository(
         }
     }.flowOn(Dispatchers.IO)
 
+    /**
+     * 提交重扫（去重 + 分片 + 单次上限），返回真正提交的文件数。
+     * @param limit 单次最多提交多少（打开文件夹 500，手动刷新 2000）
+     */
+    private fun submitRescan(paths: Collection<String>, limit: Int): Int {
+        if (paths.isEmpty()) return 0
+        val claimed = rescanDeduper.claimNew(paths, limit)
+        if (claimed.isEmpty()) return 0
+        for (chunk in claimed.chunked(SCAN_CHUNK_SIZE)) {
+            MediaScannerConnection.scanFile(context, chunk.toTypedArray(), null, null)
+        }
+        Log.i("MediaRepo", "提交重扫 ${claimed.size} 个文件（候选 ${paths.size}，已按 5 分钟去重）")
+        return claimed.size
+    }
+
     // ─── 内部方法 ───
 
     override suspend fun rescanStaleFileTimes(folders: List<MediaFolder>): Int = withContext(Dispatchers.IO) {
@@ -669,14 +682,10 @@ class AndroidMediaRepository(
                 stat = OsFileStat::stat,
                 maxDepth = 1
             )
-            val stale = files.asSequence()
-                .filter { info -> dbTimes[info.path]?.let { isFileTimeStale(it, info.modifiedSec) } == true }
-                .map { it.path }
-                .toList()
-            if (stale.isNotEmpty()) {
-                submitted += stale.size
-                MediaScannerConnection.scanFile(context, stale.toTypedArray(), null, null)
-            }
+            submitted += submitRescan(
+                findStaleTimePaths(dbTimes, files),
+                MAX_SCAN_PER_MANUAL_REFRESH
+            )
         }
         Log.i("MediaRepo", "rescanStaleFileTimes: 提交 ${submitted} 个文件")
         submitted
@@ -771,7 +780,6 @@ class AndroidMediaRepository(
             val mimeCol = it.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
             val sizeCol = it.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
             val dateCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
-            val takenCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
             val dataCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATA)
             val parentCol = it.getColumnIndex(MediaStore.Files.FileColumns.PARENT)
             val orientCol = it.getColumnIndex(MediaStore.Files.FileColumns.ORIENTATION)
@@ -785,7 +793,6 @@ class AndroidMediaRepository(
                 val mime = if (mimeCol >= 0) it.getString(mimeCol) ?: "" else ""
                 val size = if (sizeCol >= 0) it.getLong(sizeCol) else 0L
                 val date = if (dateCol >= 0) it.getLong(dateCol) else 0L
-                val taken = if (takenCol >= 0) it.getLong(takenCol) else 0L
                 val data = if (dataCol >= 0) it.getString(dataCol) ?: "" else ""
                 val parent = if (parentCol >= 0) it.getLong(parentCol) else 0L
                 val orientation = if (orientCol >= 0) it.getInt(orientCol) else 0
@@ -801,7 +808,6 @@ class AndroidMediaRepository(
                         mimeType = mime,
                         size = size,
                         dateModified = date,
-                        dateTaken = taken,
                         folderPath = data,
                         parentId = parent,
                         orientation = orientation,
@@ -1201,5 +1207,14 @@ class AndroidMediaRepository(
     companion object {
         private const val TAG = "MediaRepo"
         private val EXCLUDED_DIRS = setOf("Android", "cache", "tmp", "temp", "data")
+
+        /** MediaScanner 单次提交的分片大小（避免 Binder 事务过大）。 */
+        private const val SCAN_CHUNK_SIZE = 200
+
+        /** 打开一个文件夹时，单次最多提交多少文件重扫。 */
+        private const val MAX_SCAN_PER_FOLDER_OPEN = 500
+
+        /** 手动刷新时，单次最多提交多少文件重扫。 */
+        private const val MAX_SCAN_PER_MANUAL_REFRESH = 2_000
     }
 }

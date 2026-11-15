@@ -7,7 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * 首页文件夹排序必须与旧版一致：只用媒体库时间，不受文件时间索引影响。
+ * 首页文件夹排序必须与旧版一致：只用媒体库时间（max(拍摄时间, 修改时间)）。
  */
 class FolderSortingTest {
 
@@ -24,18 +24,6 @@ class FolderSortingTest {
     @Test
     fun `uses media store time`() {
         assertEquals(100L, folder("/a", sortTimeSec = 100).effectiveSortTime())
-    }
-
-    @Test
-    fun `ignores file time index entries`() {
-        FolderTimeIndex.clear()
-        FolderTimeIndex.replace(
-            FolderTimeEntry("/a", maxSec = 999, minSec = 999, count = 1, folderId = 0L, computedAtSec = 0L)
-        )
-
-        // 即使索引里有这个文件夹，排序仍用媒体库时间（旧版行为）
-        assertEquals(100L, folder("/a", sortTimeSec = 100).effectiveSortTime())
-        FolderTimeIndex.clear()
     }
 
     @Test

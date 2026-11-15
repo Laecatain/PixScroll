@@ -24,6 +24,7 @@ import com.example.reader.util.PreferenceKeys
 import com.example.reader.util.dataStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -68,10 +69,10 @@ class FolderListViewModel(
 
     private val thumbnailManager = application?.let { ThumbnailManager(it) }
     private var loadJob: Job? = null
-    private var timeIndexJob: Job? = null
+    private var rescanJob: Job? = null
 
     /** 手动刷新进行中（顶部按钮显示进度）。 */
-    var isRefreshingIndex by mutableStateOf(false)
+    var isRescanning by mutableStateOf(false)
         private set
 
 
@@ -242,23 +243,28 @@ class FolderListViewModel(
      * 媒体库更新后，仓库的 ContentObserver 会触发 [loadFolders]，用**旧版的排序逻辑**重新排；
      * 这里不需要自己算顺序。
      */
-    fun refreshTimeIndex() {
-        if (timeIndexJob?.isActive == true) return
+    fun refreshFileTimes() {
+        if (rescanJob?.isActive == true) return
         val folders = (_state.value as? FolderUiState.Success)?.folders ?: return
         if (folders.isEmpty()) return
 
-        isRefreshingIndex = true
-        timeIndexJob = viewModelScope.launch {
+        isRescanning = true
+        rescanJob = viewModelScope.launch {
             try {
                 val started = System.currentTimeMillis()
                 val submitted = repository.rescanStaleFileTimes(folders)
                 Log.d(TAG, "刷新: 提交 $submitted 个文件重扫, cost=${System.currentTimeMillis() - started}ms")
+                if (submitted > 0) {
+                    // 媒体库扫描是异步的：给系统一点时间，再兜底拉一次（通知可能被合并或丢失）
+                    delay(1_500)
+                    loadFolders()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "刷新失败: ${e.message}")
             } finally {
-                isRefreshingIndex = false
+                isRescanning = false
             }
         }
     }
