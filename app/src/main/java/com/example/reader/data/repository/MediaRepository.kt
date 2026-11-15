@@ -18,6 +18,7 @@ import com.example.reader.util.DimensionRecord
 import com.example.reader.util.FolderCache
 import com.example.reader.util.FolderTimeEntry
 import com.example.reader.util.FolderTimeIndex
+import com.example.reader.util.FolderTimeRebuilder
 import com.example.reader.util.folderComparator
 import com.example.reader.util.MediaDimensionsCache
 import com.example.reader.util.MediaTreeScanner
@@ -73,6 +74,12 @@ interface MediaRepository {
 
     /** 重置扫描锁，供取消 Job 后调用 */
     fun resetFolderScanLock() {}
+
+    /**
+     * 手动重建「文件夹 → 最新有效时间」索引；返回时间发生变化的文件夹数。
+     * 有效时间 = 拍摄时间优先，没有 EXIF 才用文件 mtime。
+     */
+    suspend fun rebuildFolderTimeIndex(folders: List<MediaFolder>): Int = 0
 }
 
 private val IMAGE_EXTENSIONS = setOf(
@@ -516,7 +523,11 @@ class AndroidMediaRepository(
         mediaType: Int?
     ): Flow<List<MediaItem>> = flow {
         val (mediaStoreItems, folderPath) = queryMediaStoreItems(parentId, sortMode, sortOrder, mediaType)
-        val knownFilePaths = mediaStoreItems.mapNotNull { it.folderPath.takeIf { p -> p.isNotEmpty() } }.toSet()
+        // 路径 → 拍摄时间（0 表示没有 EXIF）：补漏遍历用它来决定"这个文件的有效时间"
+        val knownDateTaken: Map<String, Long> = mediaStoreItems
+            .asSequence()
+            .filter { it.folderPath.isNotEmpty() }
+            .associate { it.folderPath to it.dateTaken }
 
         // Phase 1: 立即发射全部 MediaStore 结果（含可能过期的条目），不做任何同步 IO
         emit(mediaStoreItems)
@@ -534,7 +545,7 @@ class AndroidMediaRepository(
                 }
             }
             val scanDeferred = async {
-                findUnindexedFiles(rootPath, knownFilePaths, cacheDir, mediaType)
+                findUnindexedFiles(rootPath, knownDateTaken, cacheDir, mediaType)
             }
             staleDeferred.await() to scanDeferred.await()
         }
@@ -654,6 +665,43 @@ class AndroidMediaRepository(
 
     // ─── 内部方法 ───
 
+    override suspend fun rebuildFolderTimeIndex(folders: List<MediaFolder>): Int {
+        val refs = folders.asSequence()
+            .filter { it.folderPath.isNotEmpty() }
+            .map { FolderTimeRebuilder.FolderRef(it.id, it.folderPath) }
+            .toList()
+        if (refs.isEmpty()) return 0
+        return FolderTimeRebuilder.rebuild(
+            folders = refs,
+            cacheDir = cacheDir,
+            dateTaken = { folderId -> queryDateTakenByPath(folderId) }
+        )
+    }
+
+    /** 某目录直接子文件的 路径 → DATE_TAKEN（仅收录 > 0 的，即真有 EXIF 的）。 */
+    private fun queryDateTakenByPath(folderId: Long): Map<String, Long> {
+        val map = HashMap<String, Long>()
+        val cursor = contentResolver.query(
+            unifiedUri,
+            arrayOf(MediaStore.Files.FileColumns.DATA, MediaStore.Files.FileColumns.DATE_TAKEN),
+            "${MediaStore.Files.FileColumns.PARENT} = ?",
+            arrayOf(folderId.toString()),
+            null
+        )
+        cursor?.use {
+            val dataCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+            val takenCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
+            if (dataCol < 0 || takenCol < 0) return map
+            while (it.moveToNext()) {
+                val data = it.getString(dataCol) ?: continue
+                if (data.isEmpty()) continue
+                val taken = it.getLong(takenCol)
+                if (taken > 0) map[data] = taken
+            }
+        }
+        return map
+    }
+
     private fun queryMediaStoreItems(
         parentId: Long,
         sortMode: SortMode,
@@ -720,6 +768,7 @@ class AndroidMediaRepository(
             val mimeCol = it.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
             val sizeCol = it.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
             val dateCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+            val takenCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
             val dataCol = it.getColumnIndex(MediaStore.Files.FileColumns.DATA)
             val parentCol = it.getColumnIndex(MediaStore.Files.FileColumns.PARENT)
             val orientCol = it.getColumnIndex(MediaStore.Files.FileColumns.ORIENTATION)
@@ -733,6 +782,7 @@ class AndroidMediaRepository(
                 val mime = if (mimeCol >= 0) it.getString(mimeCol) ?: "" else ""
                 val size = if (sizeCol >= 0) it.getLong(sizeCol) else 0L
                 val date = if (dateCol >= 0) it.getLong(dateCol) else 0L
+                val taken = if (takenCol >= 0) it.getLong(takenCol) else 0L
                 val data = if (dataCol >= 0) it.getString(dataCol) ?: "" else ""
                 val parent = if (parentCol >= 0) it.getLong(parentCol) else 0L
                 val orientation = if (orientCol >= 0) it.getInt(orientCol) else 0
@@ -748,6 +798,7 @@ class AndroidMediaRepository(
                         mimeType = mime,
                         size = size,
                         dateModified = date,
+                        dateTaken = taken,
                         folderPath = data,
                         parentId = parent,
                         orientation = orientation,
@@ -835,7 +886,7 @@ class AndroidMediaRepository(
 
     private suspend fun findUnindexedFiles(
         rootPath: String,
-        knownFilePaths: Set<String>,
+        knownFiles: Map<String, Long>,
         cacheDir: File?,
         mediaType: Int? = null,
         preloadedCache: MutableMap<String, DimensionRecord>? = null
@@ -859,11 +910,18 @@ class AndroidMediaRepository(
             for (info in files) {
                 currentCoroutineContext().ensureActive()
 
-                scannedCount++
-                if (info.modifiedSec > maxModifiedSec) maxModifiedSec = info.modifiedSec
-                if (info.modifiedSec < minModifiedSec) minModifiedSec = info.modifiedSec
+                // 有效时间与旧版一致：有拍摄时间用拍摄时间，没有才用文件时间（用户可能用文件管理器改过）
+                val taken = knownFiles[info.path] ?: 0L
+                val effectiveSec = if (taken > 0) taken else info.modifiedSec
 
-                if (info.path in knownFilePaths) continue
+                // 只聚合该目录的直接子文件（与媒体库 PARENT 口径一致；子目录由各自条目负责）
+                if (File(info.path).parentFile?.path == rootPath) {
+                    scannedCount++
+                    if (effectiveSec > maxModifiedSec) maxModifiedSec = effectiveSec
+                    if (effectiveSec < minModifiedSec) minModifiedSec = effectiveSec
+                }
+
+                if (info.path in knownFiles) continue
 
                 val isVideo2 = info.extension in VIDEO_EXTENSIONS
                 val mime = estimateMimeType(info.extension)

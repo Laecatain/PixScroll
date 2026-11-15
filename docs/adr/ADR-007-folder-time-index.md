@@ -381,3 +381,17 @@ object FolderTimeIndex {
 - **手动刷新按钮**：顶栏刷新图标 → 一次 O(全机文件) 扫描 + 重排；这是唯一的全量扫描入口。
 - **删除**：30s TTL 自动重建、`maybeRebuildTimeIndex`、重建后的 `loadFolders()` 全量重载。
 - **模型**：`MediaFolder` 新增 `sortTimeSec`（媒体库时间回退值），`FolderCache` 持久化该字段；排序逻辑统一到 `FolderSorting.folderComparator`。
+
+## 17. 修订（v5，2026-11-15）
+
+恢复旧版的时间语义，索引值改为**有效时间**：
+
+```
+有效时间 = DATE_TAKEN > 0 ? DATE_TAKEN : 文件 mtime
+```
+
+- 相机照片（有 EXIF）仍然按拍摄时间排序 —— 与改造前完全一致；
+- 没有 EXIF 的图片（漫画/下载/截图）用文件 mtime，文件管理器改过的时间能生效；
+- 聚合口径回到「直接子文件」（与媒体库 PARENT 一致），子目录时间由父目录传播获得；
+- `FolderTimeIndex.VERSION` 升到 2，旧版（纯 mtime）索引整份丢弃并重建；
+- 手动重建通过 `MediaRepository.rebuildFolderTimeIndex`，按文件夹查询 `DATE_TAKEN` 后与 mtime 合并。

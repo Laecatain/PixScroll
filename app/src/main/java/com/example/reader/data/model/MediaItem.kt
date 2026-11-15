@@ -16,7 +16,9 @@ data class MediaItem(
     val mediaType: Int = 0,
     val width: Int = 0,
     val height: Int = 0,
-    val thumbnailPath: String? = null
+    val thumbnailPath: String? = null,
+    /** EXIF/拍摄时间（MediaStore DATE_TAKEN），0 表示没有 */
+    val dateTaken: Long = 0L
 ) {
     val isVideo: Boolean get() = mimeType.startsWith("video/")
 

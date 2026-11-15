@@ -44,7 +44,8 @@ data class FolderTimeEntry(
  */
 object FolderTimeIndex {
 
-    const val VERSION = 1
+    // v2: 值改为「有效时间」（拍摄时间优先、否则文件 mtime）；旧索引整份丢弃重建
+    const val VERSION = 2
     const val FILE_NAME = "folder_time_index.json"
 
     private val lock = Any()

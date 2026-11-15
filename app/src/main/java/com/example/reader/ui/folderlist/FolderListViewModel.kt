@@ -15,7 +15,6 @@ import com.example.reader.data.repository.SortMode
 import com.example.reader.data.repository.SortOrder
 import com.example.reader.util.FolderCache
 import com.example.reader.util.FolderTimeIndex
-import com.example.reader.util.FolderTimeRebuilder
 import com.example.reader.util.folderComparator
 import com.example.reader.util.ThumbnailManager
 import com.example.reader.util.saveFolderSortMode
@@ -259,17 +258,15 @@ class FolderListViewModel(
      * 这是唯一会做 O(全机文件) 扫描的入口，由用户显式触发。
      */
     fun refreshTimeIndex() {
-        val app = application ?: return
         if (timeIndexJob?.isActive == true) return
         val folders = (_state.value as? FolderUiState.Success)?.folders ?: return
-        val paths = folders.map { it.folderPath }.filter { it.isNotEmpty() }
-        if (paths.isEmpty()) return
+        if (folders.isEmpty()) return
 
         isRefreshingIndex = true
         timeIndexJob = viewModelScope.launch {
             try {
                 val started = System.currentTimeMillis()
-                val changed = FolderTimeRebuilder.rebuild(paths, app.cacheDir, nowSec = started / 1000L)
+                val changed = repository.rebuildFolderTimeIndex(folders)
                 Log.d(TAG, "手动重建文件夹时间索引: changed=$changed cost=${System.currentTimeMillis() - started}ms")
                 applyTimeIndexIfChanged(force = true)
             } catch (e: CancellationException) {

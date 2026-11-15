@@ -44,15 +44,22 @@ class FolderTimeRebuilderTest {
         file.setLastModified(mtimeSec * 1000L)
     }
 
-    private fun rebuild(paths: List<File>, cacheDir: File = tmp.newFolder(), nowSec: Long = 9_000L) =
-        runBlocking {
-            FolderTimeRebuilder.rebuild(
-                folderPaths = paths.map { it.absolutePath },
-                cacheDir = cacheDir,
-                nowSec = nowSec,
-                stat = ::statOf
-            )
-        }
+    private fun rebuild(
+        paths: List<File>,
+        cacheDir: File = tmp.newFolder(),
+        nowSec: Long = 9_000L,
+        takenByPath: Map<String, Long> = emptyMap()
+    ) = runBlocking {
+        FolderTimeRebuilder.rebuild(
+            folders = paths.map {
+                FolderTimeRebuilder.FolderRef(it.absolutePath.hashCode().toLong(), it.absolutePath)
+            },
+            cacheDir = cacheDir,
+            nowSec = nowSec,
+            stat = ::statOf,
+            dateTaken = { _ -> takenByPath }
+        )
+    }
 
     @Test
     fun `flat folder takes newest direct file`() {
@@ -66,6 +73,35 @@ class FolderTimeRebuilderTest {
         assertEquals(2_000L, FolderTimeIndex.peek(root.absolutePath)?.maxSec)
         assertEquals(1_000L, FolderTimeIndex.peek(root.absolutePath)?.minSec)
         assertEquals(2, FolderTimeIndex.peek(root.absolutePath)?.count)
+    }
+
+    @Test
+    fun `date taken wins over file mtime`() {
+        val root = tmp.newFolder()
+        val photo = File(root, "photo.jpg")
+        photo.writeBytes(ByteArray(4))
+        photo.setLastModified(1_000L * 1000)
+
+        rebuild(listOf(root), takenByPath = mapOf(photo.absolutePath to 5_000L))
+
+        assertEquals(5_000L, FolderTimeIndex.peek(root.absolutePath)?.maxSec)
+    }
+
+    @Test
+    fun `files without exif use file mtime`() {
+        val root = tmp.newFolder()
+        val photo = File(root, "photo.jpg")
+        photo.writeBytes(ByteArray(4))
+        photo.setLastModified(7_000L * 1000)
+        val comic = File(root, "comic.jpg")
+        comic.writeBytes(ByteArray(4))
+        comic.setLastModified(3_000L * 1000)
+
+        // 只有 photo 有拍摄时间；comic 用文件时间
+        rebuild(listOf(root), takenByPath = mapOf(photo.absolutePath to 2_000L))
+
+        // 有效时间分别是 2000 和 3000 → 取最大 3000
+        assertEquals(3_000L, FolderTimeIndex.peek(root.absolutePath)?.maxSec)
     }
 
     @Test

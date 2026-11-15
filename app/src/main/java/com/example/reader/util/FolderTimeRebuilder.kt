@@ -7,19 +7,22 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * 重建文件夹时间索引：为首页"按日期"排序计算「文件夹内媒体的最新文件时间」。
+ * 重建文件夹时间索引：为首页"按日期"排序计算「文件夹内媒体的最新有效时间」。
  *
- * 口径：
- * - 先取该目录**直接子文件**的最大 mtime（一次 `maxDepth = 1` 扫描）；
- * - 再把自己目录内的最大值**向上传播**给所有祖先文件夹（祖先必须出现在本次 folderPaths 中），
- *   这样 `Comics/Vol01` 的时间也能反映到 `Comics` 上。
+ * 有效时间的口径与旧版文件夹排序**完全一致**：
+ * `有效时间 = DATE_TAKEN > 0 ? DATE_TAKEN : 文件 mtime`
+ * —— 相机照片仍按拍摄时间，没有 EXIF 的图片（漫画/下载）才用文件时间，
+ * 这样用户用文件管理器改的时间也能生效。
  *
- * 成本：每个文件夹一次扫描，每个文件**恰好 1 次 stat**（[MediaTreeScanner]）。
+ * 聚合口径：只统计该目录**直接子文件**（与媒体库 PARENT 一致），
+ * 再把自己目录内的最大值**向上传播**给已知的祖先文件夹。
  *
- * ADR-007 D3：只有重建（这里）能整体替换索引并允许时间变小；
- * 遍历被取消时直接抛出 CancellationException，不写任何值。
+ * 成本：每个文件夹 1 次 listdir + 每个文件 1 次 stat（[MediaTreeScanner]）。
  */
 object FolderTimeRebuilder {
+
+    /** 一个待重建的文件夹：id 用于查拍摄时间，path 用于扫描与索引键。 */
+    data class FolderRef(val id: Long, val path: String)
 
     /** 与 MediaRepository.ALL_MEDIA_EXTENSIONS 保持一致。 */
     private val MEDIA_EXTENSIONS = setOf(
@@ -31,38 +34,53 @@ object FolderTimeRebuilder {
     private val EXCLUDED_DIRS = setOf("Android", "cache", "tmp", "temp", "data")
 
     /**
-     * @param stat 可注入，便于纯 JVM 单测；生产使用 [OsFileStat.stat]
-     * @return 时间发生变化的文件夹数量（0 表示顺序无需变化）
+     * @param stat 可注入（测试用）；生产为 [OsFileStat.stat]
+     * @param dateTaken 按文件夹查询「路径 → 拍摄时间」，0/缺失表示无 EXIF
+     * @return 时间发生变化的文件夹数量
      */
     suspend fun rebuild(
-        folderPaths: Collection<String>,
+        folders: Collection<FolderRef>,
         cacheDir: File?,
         nowSec: Long = System.currentTimeMillis() / 1000L,
-        stat: (String) -> MediaFileStat? = OsFileStat::stat
+        stat: (String) -> MediaFileStat? = OsFileStat::stat,
+        dateTaken: (folderId: Long) -> Map<String, Long> = { emptyMap() }
     ): Int = withContext(Dispatchers.IO) {
-        val known = folderPaths.filter { it.isNotBlank() }.toSet()
+        val refs = folders.filter { it.path.isNotBlank() }
+        val known = refs.map { it.path }.toSet()
 
         val directMax = LinkedHashMap<String, Long>()
         val directMin = HashMap<String, Long>()
         val directCount = HashMap<String, Int>()
 
-        for (path in known) {
+        for (ref in refs) {
             currentCoroutineContext().ensureActive()
             val files = MediaTreeScanner.scan(
-                rootPath = path,
+                rootPath = ref.path,
                 mediaExtensions = MEDIA_EXTENSIONS,
                 excludedDirs = EXCLUDED_DIRS,
                 stat = stat,
                 maxDepth = 1
             )
             if (files.isEmpty()) continue
-            directMax[path] = files.maxOf { it.modifiedSec }
-            directMin[path] = files.minOf { it.modifiedSec }
-            directCount[path] = files.size
+
+            val takenByPath = dateTaken(ref.id)
+            var max = Long.MIN_VALUE
+            var min = Long.MAX_VALUE
+            var count = 0
+            for (info in files) {
+                val effective = takenByPath[info.path]?.takeIf { it > 0 } ?: info.modifiedSec
+                if (effective > max) max = effective
+                if (effective < min) min = effective
+                count++
+            }
+            if (count == 0) continue
+
+            directMax[ref.path] = max
+            directMin[ref.path] = min
+            directCount[ref.path] = count
         }
 
         if (directMax.isEmpty()) {
-            // 没有任何可用的文件时间：清空并记录"已重建"，避免每次进首页都重复扫描
             FolderTimeIndex.replaceAll(emptyList(), nowSec)
             FolderTimeIndex.flush(cacheDir)
             return@withContext 0
@@ -72,7 +90,6 @@ object FolderTimeRebuilder {
         val aggregated = HashMap<String, Long>(directMax.size * 2)
         aggregated.putAll(directMax)
         for ((path, max) in directMax) {
-            // 用 File.parentFile 而不是字符串截断：兼容 Windows（单测）与 Android 的路径分隔符
             var parent = File(path).parentFile?.path
             while (parent != null) {
                 if (parent in known) {
