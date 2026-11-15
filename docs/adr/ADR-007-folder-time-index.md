@@ -127,7 +127,8 @@ Os.stat(path, st)          // 一次 syscall：类型 + size + mtime
 
 - 净效果：每个文件 `stat` 从 3–4 次降为 1 次；对**已索引**文件也能顺带拿到 mtime。
 - 因此"索引零额外成本"**依赖 D6**：D6 未合入时，该收益不成立（需为已索引文件补一次 `lastModified()`）。
-- D6 作为前置基础设施独立先行合入（见 ADR-008 占位）。
+- D6 已实现为 [MediaTreeScanner](../../app/src/main/java/com/example/reader/util/MediaTreeScanner.kt)：单次 `Os.stat`（`OsFileStat`），`MediaTreeScannerTest` 覆盖过滤语义与「每条目一次 stat」；`MediaRepository` 的 `findUnindexedFiles` / `findUnindexedFilesLight` 已切换到该扫描器。
+- 原 `walkMediaFiles`（`walkTopDown` + 多次 stat）已删除。
 
 ### 4.7 D7 — 缓存头补排序键
 

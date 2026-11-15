@@ -17,6 +17,8 @@ import com.example.reader.data.model.MediaItem
 import com.example.reader.util.DimensionRecord
 import com.example.reader.util.FolderCache
 import com.example.reader.util.MediaDimensionsCache
+import com.example.reader.util.MediaTreeScanner
+import com.example.reader.util.OsFileStat
 import com.example.reader.util.SearchIndex
 import com.example.reader.util.SearchableMediaEntry
 import com.example.reader.util.FolderCoverStrategy
@@ -766,8 +768,7 @@ class AndroidMediaRepository(
         } catch (_: Exception) { null }
     }
 
-    /** FileTreeWalk — shared traversal logic for both getAllFolders and getMediaByFolder. */
-    /** Lightweight info from FileTreeWalk — no Uri construction, no dimension decode. */
+    /** 单次 stat 扫描得到的轻量信息 — 不构造 Uri，不解码尺寸。 */
     private data class UnindexedFileInfo(
         val absPath: String,
         val mime: String,
@@ -775,22 +776,6 @@ class AndroidMediaRepository(
         val dateModified: Long,
         val size: Long
     )
-
-    /** Shared directory walk: skips hidden dirs, EXCLUDED_DIRS, .nomedia, maxDepth 4. */
-    private fun walkMediaFiles(rootPath: String): Sequence<File> {
-        val root = File(rootPath)
-        if (!root.isDirectory) return emptySequence()
-        return root.walkTopDown()
-            .maxDepth(4)
-            .onEnter { file ->
-                if (file.isDirectory) {
-                    if (file.name.startsWith(".") || file.name in EXCLUDED_DIRS) return@onEnter false
-                    if (File(file, ".nomedia").exists()) return@onEnter false
-                }
-                true
-            }
-            .filter { file -> file.isFile && file.extension.lowercase() in ALL_MEDIA_EXTENSIONS }
-    }
 
     /**
      * Root-level scan for folder-level aggregation (count + cover).
@@ -802,24 +787,25 @@ class AndroidMediaRepository(
         rootPath: String,
         knownFilePaths: Set<String>
     ): List<UnindexedFileInfo> {
-        val root = File(rootPath)
-        if (!root.isDirectory) return emptyList()
         val items = mutableListOf<UnindexedFileInfo>()
         try {
-            val files = root.listFiles() ?: return emptyList()
-            for (file in files) {
-                if (!file.isFile) continue
-                if (file.absolutePath in knownFilePaths) continue
-                val ext = file.extension.lowercase()
-                if (ext !in ALL_MEDIA_EXTENSIONS) continue
-                val isVid = ext in VIDEO_EXTENSIONS
+            // 只扫直接子文件：maxDepth = 1（ADR-007 D6：单次 Os.stat，类型/大小/mtime 一次拿到）
+            val files = MediaTreeScanner.scan(
+                rootPath = rootPath,
+                mediaExtensions = ALL_MEDIA_EXTENSIONS,
+                excludedDirs = EXCLUDED_DIRS,
+                stat = OsFileStat::stat,
+                maxDepth = 1
+            )
+            for (info in files) {
+                if (info.path in knownFilePaths) continue
                 items.add(
                     UnindexedFileInfo(
-                        absPath = file.absolutePath,
-                        mime = estimateMimeType(ext),
-                        isVideo = isVid,
-                        dateModified = file.lastModified() / 1000,
-                        size = file.length()
+                        absPath = info.path,
+                        mime = estimateMimeType(info.extension),
+                        isVideo = info.extension in VIDEO_EXTENSIONS,
+                        dateModified = info.modifiedSec,
+                        size = info.size
                     )
                 )
             }
@@ -839,20 +825,26 @@ class AndroidMediaRepository(
         val items = mutableListOf<MediaItem>()
 
         try {
-            walkMediaFiles(rootPath).forEach { file ->
+            // ADR-007 D6：单次 Os.stat 遍历（类型/大小/mtime 一次拿到），替代 walkTopDown 的多重 stat
+            val files = MediaTreeScanner.scan(
+                rootPath = rootPath,
+                mediaExtensions = ALL_MEDIA_EXTENSIONS,
+                excludedDirs = EXCLUDED_DIRS,
+                stat = OsFileStat::stat
+            )
+            for (info in files) {
                 currentCoroutineContext().ensureActive()
-                val absPath = file.absolutePath
-                if (absPath in knownFilePaths) return@forEach
+                if (info.path in knownFilePaths) continue
 
-                val isVideo2 = file.extension.lowercase() in VIDEO_EXTENSIONS
-                val mime = estimateMimeType(file.extension.lowercase())
+                val isVideo2 = info.extension in VIDEO_EXTENSIONS
+                val mime = estimateMimeType(info.extension)
                 val (w, h) = if (!isVideo2) {
-                    val uriStr = Uri.fromFile(file).toString()
+                    val uriStr = Uri.fromFile(File(info.path)).toString()
                     val cached = cache?.get(uriStr)
                     if (cached != null) {
                         Pair(cached.width, cached.height)
                     } else {
-                        val decoded = decodeBounds(file.absolutePath)
+                        val decoded = decodeBounds(info.path)
                         if (decoded != null) {
                             recordsToSave?.put(uriStr, decoded)
                             Pair(decoded.width, decoded.height)
@@ -862,12 +854,12 @@ class AndroidMediaRepository(
 
                 items.add(
                     MediaItem(
-                        uri = Uri.fromFile(file),
-                        name = file.name,
+                        uri = Uri.fromFile(File(info.path)),
+                        name = info.name,
                         mimeType = mime,
-                        size = file.length(),
-                        dateModified = file.lastModified() / 1000,
-                        folderPath = absPath,
+                        size = info.size,
+                        dateModified = info.modifiedSec,
+                        folderPath = info.path,
                         parentId = 0,
                         orientation = 0,
                         mediaType = if (isVideo2) MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
