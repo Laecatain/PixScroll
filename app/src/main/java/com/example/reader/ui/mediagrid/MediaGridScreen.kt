@@ -42,6 +42,7 @@ import com.example.reader.util.PlayerPreloader
 import com.example.reader.util.PreferenceKeys
 import com.example.reader.util.VideoCoverStrategy
 import com.example.reader.util.ThumbnailManager
+import com.example.reader.util.sortOrderLabel
 import com.example.reader.util.dataStore
 import com.example.reader.util.rememberVideoPlayerPreference
 import com.example.reader.util.shouldOpenInApp
@@ -137,7 +138,7 @@ fun MediaGridScreen(
                             HorizontalDivider()
                             DropdownMenuItem(
                                 text = {
-                                    Text(if (state.sortOrder == SortOrder.DESC) "降序 ↓" else "升序 ↑")
+                                    Text(sortOrderLabel(state.sortMode, state.sortOrder))
                                 },
                                 onClick = {
                                     viewModel.toggleSortOrder()

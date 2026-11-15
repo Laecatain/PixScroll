@@ -38,6 +38,7 @@ import com.example.reader.ui.common.FastScroller
 import com.example.reader.ui.common.FolderGridCard
 import com.example.reader.ui.theme.ThemeState
 import com.example.reader.util.ThumbnailManager
+import com.example.reader.util.sortOrderLabel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,7 +104,7 @@ fun FolderListScreen(
                             HorizontalDivider()
                             DropdownMenuItem(
                                 text = {
-                                    Text(if (viewModel.sortOrder == SortOrder.DESC) "降序 ↓" else "升序 ↑")
+                                    Text(sortOrderLabel(viewModel.sortMode, viewModel.sortOrder))
                                 },
                                 onClick = {
                                     viewModel.toggleSortOrder()
