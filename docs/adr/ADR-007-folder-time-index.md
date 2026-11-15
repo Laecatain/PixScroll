@@ -336,6 +336,7 @@ object FolderTimeIndex {
 
 ## 13. 相关文档
 
+- `docs/issues/ISSUE-001-parent-child-grid-duplication.md`（网格递归口径的来源，与 4.2/8.6 相关）
 - `docs/plan-space-for-time-optimization.md`
 - `docs/adr/ADR-005-video-thumbnail-warmup-and-folder-cover.md`
 - `CLAUDE.md`（Key Layers / Storage）
