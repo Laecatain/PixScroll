@@ -16,7 +16,9 @@ import com.example.reader.data.model.MediaFolder
 import com.example.reader.data.model.MediaItem
 import com.example.reader.util.DimensionRecord
 import com.example.reader.util.FolderCache
+import com.example.reader.util.FolderTimeEntry
 import com.example.reader.util.FolderTimeIndex
+import com.example.reader.util.folderComparator
 import com.example.reader.util.MediaDimensionsCache
 import com.example.reader.util.MediaTreeScanner
 import com.example.reader.util.OsFileStat
@@ -492,20 +494,10 @@ class AndroidMediaRepository(
                 coverPath = acc.coverPath,
                 coverDateModified = acc.coverDateModified,
                 coverSize = acc.coverSize,
-                coverThumbnailPath = acc.coverThumbnailPath
+                coverThumbnailPath = acc.coverThumbnailPath,
+                sortTimeSec = acc.maxDate
             )
-        }.sortedWith(
-            when (sortMode) {
-                SortMode.NAME -> compareBy<MediaFolder> { it.folderName.lowercase() }
-                // 时间排序：优先用「文件时间索引」（用户改 mtime 后能反映出来），缺失时回退到媒体库时间
-                SortMode.DATE -> compareByDescending<MediaFolder> { folder ->
-                    FolderTimeIndex.peek(folder.folderPath)?.maxSec
-                        ?: folderMap[folder.id]?.maxDate
-                        ?: 0L
-                }.thenBy { it.folderName }
-                SortMode.SIZE -> compareByDescending<MediaFolder> { it.mediaCount }
-            }.let { if (sortOrder == SortOrder.ASC) it.reversed() else it }
-        )
+        }.sortedWith(folderComparator(sortMode, sortOrder))
 
         cacheDir?.let { FolderCache.saveFolders(it, folders, folderCoverStrategy = folderCoverStrategy.name, videoCoverStrategy = videoCoverStrategy.name) }
         emit(folders)
@@ -535,22 +527,34 @@ class AndroidMediaRepository(
         if (rootPath.isEmpty()) return@flow
 
         // Phase 1.5 + Phase 2 并行执行：异步过期检查 & FileTreeWalk 补漏
-        val (staleList, unindexedList) = withContext(Dispatchers.IO) {
+        val (staleItems, scan) = withContext(Dispatchers.IO) {
             val staleDeferred = async {
                 mediaStoreItems.filter { item ->
                     item.folderPath.isNotEmpty() && !File(item.folderPath).exists()
                 }
             }
-            val unindexedDeferred = async {
+            val scanDeferred = async {
                 findUnindexedFiles(rootPath, knownFilePaths, cacheDir, mediaType)
             }
-            listOf(staleDeferred.await(), unindexedDeferred.await())
+            staleDeferred.await() to scanDeferred.await()
         }
+        val unindexedItems = scan.items
 
-        @Suppress("UNCHECKED_CAST")
-        val staleItems = staleList as List<MediaItem>
-        @Suppress("UNCHECKED_CAST")
-        val unindexedItems = unindexedList as List<MediaItem>
+        // 打开文件夹本来就要遍历整个目录：顺手把「该文件夹最新的文件时间」写进索引。
+        // 只有遍历完整结束时才写（取消/权限异常导致的部分结果不可信）。
+        if (scan.completed && scan.scannedCount > 0 && scan.maxModifiedSec > 0) {
+            FolderTimeIndex.replace(
+                FolderTimeEntry(
+                    path = rootPath,
+                    maxSec = scan.maxModifiedSec,
+                    minSec = scan.minModifiedSec,
+                    count = scan.scannedCount,
+                    folderId = parentId,
+                    computedAtSec = System.currentTimeMillis() / 1000L
+                )
+            )
+            FolderTimeIndex.flush(cacheDir)
+        }
 
         // 触发 MediaScanner 重新索引过期文件所在目录
         val staleDirs = staleItems.map { it.folderPath.substringBeforeLast("/") }.distinct()
@@ -819,16 +823,30 @@ class AndroidMediaRepository(
         return items
     }
 
+    /** 打开文件夹时一次遍历的结果：补漏条目 + 该目录子树的时间聚合。 */
+    private data class FolderScanResult(
+        val items: List<MediaItem>,
+        val maxModifiedSec: Long,
+        val minModifiedSec: Long,
+        val scannedCount: Int,
+        /** 遍历是否完整结束（被取消/权限异常时为 false，此时不得写入时间索引） */
+        val completed: Boolean
+    )
+
     private suspend fun findUnindexedFiles(
         rootPath: String,
         knownFilePaths: Set<String>,
         cacheDir: File?,
         mediaType: Int? = null,
         preloadedCache: MutableMap<String, DimensionRecord>? = null
-    ): List<MediaItem> {
+    ): FolderScanResult {
         val cache = preloadedCache ?: if (cacheDir != null) MediaDimensionsCache.load(cacheDir) else null
         val recordsToSave = if (cacheDir != null) mutableMapOf<String, DimensionRecord>() else null
         val items = mutableListOf<MediaItem>()
+        var maxModifiedSec = 0L
+        var minModifiedSec = Long.MAX_VALUE
+        var scannedCount = 0
+        var completed = false
 
         try {
             // ADR-007 D6：单次 Os.stat 遍历（类型/大小/mtime 一次拿到），替代 walkTopDown 的多重 stat
@@ -840,6 +858,11 @@ class AndroidMediaRepository(
             )
             for (info in files) {
                 currentCoroutineContext().ensureActive()
+
+                scannedCount++
+                if (info.modifiedSec > maxModifiedSec) maxModifiedSec = info.modifiedSec
+                if (info.modifiedSec < minModifiedSec) minModifiedSec = info.modifiedSec
+
                 if (info.path in knownFilePaths) continue
 
                 val isVideo2 = info.extension in VIDEO_EXTENSIONS
@@ -875,6 +898,7 @@ class AndroidMediaRepository(
                     )
                 )
             }
+            completed = true
         } catch (_: SecurityException) { }
 
         if (recordsToSave != null && recordsToSave.isNotEmpty() && cache != null) {
@@ -885,7 +909,13 @@ class AndroidMediaRepository(
         val filteredItems = if (mediaType != null) {
             items.filter { it.mediaType == mediaType }
         } else items
-        return filteredItems
+        return FolderScanResult(
+            items = filteredItems,
+            maxModifiedSec = maxModifiedSec,
+            minModifiedSec = if (minModifiedSec == Long.MAX_VALUE) 0L else minModifiedSec,
+            scannedCount = scannedCount,
+            completed = completed
+        )
     }
 
     private fun normalizeMimeType(mime: String, mediaType: Int): String {

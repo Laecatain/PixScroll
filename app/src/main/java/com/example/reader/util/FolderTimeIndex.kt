@@ -71,6 +71,9 @@ object FolderTimeIndex {
     /** 最近一次全量重建的时间；0 表示从未重建。 */
     fun rebuiltAt(): Long = rebuiltAtSec
 
+    /** 内容版本号：每次写入自增，供首页判断"需不需要重新应用排序"。 */
+    fun revision(): Long = revision
+
     /**
      * 读取缓存并替换内存中的索引。
      * 文件缺失/损坏/版本不符 → 空表（不是异常）。

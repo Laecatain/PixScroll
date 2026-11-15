@@ -10,6 +10,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.automirrored.filled.Sort
@@ -74,6 +75,19 @@ fun FolderListScreen(
                 actions = {
                     IconButton(onClick = onSearch) {
                         Icon(Icons.Filled.Search, contentDescription = "搜索")
+                    }
+                    IconButton(
+                        onClick = { viewModel.refreshTimeIndex() },
+                        enabled = !viewModel.isRefreshingIndex
+                    ) {
+                        if (viewModel.isRefreshingIndex) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(Icons.Filled.Refresh, contentDescription = "按最新文件时间刷新排序")
+                        }
                     }
                     Box {
                         IconButton(onClick = { showSortMenu = true }) {

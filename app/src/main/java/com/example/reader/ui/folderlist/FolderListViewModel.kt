@@ -16,6 +16,7 @@ import com.example.reader.data.repository.SortOrder
 import com.example.reader.util.FolderCache
 import com.example.reader.util.FolderTimeIndex
 import com.example.reader.util.FolderTimeRebuilder
+import com.example.reader.util.folderComparator
 import com.example.reader.util.ThumbnailManager
 import com.example.reader.util.saveFolderSortMode
 import com.example.reader.util.saveFolderSortOrder
@@ -44,9 +45,6 @@ import kotlinx.coroutines.launch
 
 private const val TAG = "FolderListVM"
 
-/** 文件夹文件时间索引的 TTL：超过这个间隔回首页时后台重建一次。 */
-private const val TIME_INDEX_TTL_SEC = 30L
-
 class FolderListViewModel(
     private val repository: MediaRepository,
     private val application: Application? = null
@@ -74,6 +72,13 @@ class FolderListViewModel(
     private val thumbnailManager = application?.let { ThumbnailManager(it) }
     private var loadJob: Job? = null
     private var timeIndexJob: Job? = null
+
+    /** 手动刷新索引进行中（顶部按钮显示进度）。 */
+    var isRefreshingIndex by mutableStateOf(false)
+        private set
+
+    /** 上一次排序所基于的索引版本；与 FolderTimeIndex.revision() 不同才重排。 */
+    private var lastAppliedTimeIndexRevision = 0L
 
 
     val imageFolders: StateFlow<List<MediaFolder>>
@@ -240,49 +245,52 @@ class FolderListViewModel(
     }
 
     /**
-     * 回到首页时调用：TTL 过期就后台重建文件时间索引，完成后重排。
-     * 这是"改了文件时间后切回 App，首页顺序能跟上"的触发点。
+     * 回到首页时调用（从文件夹返回、或从别的应用切回）。
+     *
+     * **不扫描、不 IO**：只检查文件时间索引有没有被更新过（比如刚才打开文件夹时顺手写入的），
+     * 有变化才在内存里重排一次。
      */
     fun onScreenResumed() {
-        val current = _state.value
-        if (current is FolderUiState.Success) {
-            maybeRebuildTimeIndex(current.folders)
-        }
+        applyTimeIndexIfChanged()
     }
 
     /**
-     * 重建"文件夹 → 最新文件时间"索引（TTL 内跳过）。
-     *
-     * 只在文件时间真的变化时触发一次 [loadFolders] 重排；不新增任何用户入口。
+     * 手动重建文件时间索引：批量改过文件时间后点一下，立刻按新时间排序。
+     * 这是唯一会做 O(全机文件) 扫描的入口，由用户显式触发。
      */
-    private fun maybeRebuildTimeIndex(folders: List<MediaFolder>) {
+    fun refreshTimeIndex() {
         val app = application ?: return
-        if (folders.isEmpty()) return
         if (timeIndexJob?.isActive == true) return
-
-        val now = System.currentTimeMillis() / 1000L
-        if (now - FolderTimeIndex.rebuiltAt() < TIME_INDEX_TTL_SEC) return
-
+        val folders = (_state.value as? FolderUiState.Success)?.folders ?: return
         val paths = folders.map { it.folderPath }.filter { it.isNotEmpty() }
         if (paths.isEmpty()) return
 
+        isRefreshingIndex = true
         timeIndexJob = viewModelScope.launch {
             try {
-                val changed = FolderTimeRebuilder.rebuild(paths, app.cacheDir)
-                Log.d(TAG, "文件时间索引重建完成: changed=$changed")
-                if (changed > 0) {
-                    loadFolders()
-                } else {
-                    // 没有变化也要刷新 rebuiltAt，避免 TTL 过期后反复全量扫描
-                    FolderTimeIndex.markRebuilt()
-                    FolderTimeIndex.flush(app.cacheDir)
-                }
+                val started = System.currentTimeMillis()
+                val changed = FolderTimeRebuilder.rebuild(paths, app.cacheDir, nowSec = started / 1000L)
+                Log.d(TAG, "手动重建文件夹时间索引: changed=$changed cost=${System.currentTimeMillis() - started}ms")
+                applyTimeIndexIfChanged(force = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "文件时间索引重建失败: ${e.message}")
+                Log.w(TAG, "索引重建失败: ${e.message}")
+            } finally {
+                isRefreshingIndex = false
             }
         }
+    }
+
+    /** 索引版本变了才重排；[force] 用于手动刷新（即使版本没变也重排一次）。 */
+    private fun applyTimeIndexIfChanged(force: Boolean = false) {
+        val revision = FolderTimeIndex.revision()
+        if (!force && revision == lastAppliedTimeIndexRevision) return
+        val current = _state.value
+        if (current !is FolderUiState.Success) return
+
+        lastAppliedTimeIndexRevision = revision
+        _state.value = FolderUiState.Success(current.folders.sortedWith(folderComparator(sortMode, sortOrder)))
     }
 
     private fun loadFolders() {
@@ -299,8 +307,8 @@ class FolderListViewModel(
                     .onEach { folders ->
                         Log.d(TAG, "Flow.onEach: ${folders.size} 个文件夹 [thread=${Thread.currentThread().name}]")
                         _state.value = FolderUiState.Success(folders)
+                        lastAppliedTimeIndexRevision = FolderTimeIndex.revision()
                         refreshCoverThumbnailCache(folders)
-                        maybeRebuildTimeIndex(folders)
                     }
                     .onCompletion { cause ->
                         Log.d(TAG, "Flow.onCompletion [thread=${Thread.currentThread().name}] cause=$cause")

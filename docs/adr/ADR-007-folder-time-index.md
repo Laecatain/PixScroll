@@ -371,3 +371,13 @@ object FolderTimeIndex {
 
 实现位置：`FolderTimeRebuilder`（重建）、`FolderTimeIndex`（持久化）、
 `MediaRepository.getAllFolders`（排序键）、`FolderListViewModel`（TTL 触发）。
+
+## 16. 修订（v4，2026-11-15）
+
+按"不新增后台扫描、复用打开文件夹时的遍历"重做触发方式：
+
+- **打开文件夹即更新**：`getMediaByFolder` 的 Phase 2 本来就要遍历目录，现在顺带算出该目录子树的 max / min / count，写入 `folder_time_index.json`（**仅在遍历完整结束时**写入）。
+- **回到首页零 IO 重排**：`ON_RESUME` 只比较 `FolderTimeIndex.revision()`，变了才在内存里按索引重排；**不重跑** `getAllFolders`。
+- **手动刷新按钮**：顶栏刷新图标 → 一次 O(全机文件) 扫描 + 重排；这是唯一的全量扫描入口。
+- **删除**：30s TTL 自动重建、`maybeRebuildTimeIndex`、重建后的 `loadFolders()` 全量重载。
+- **模型**：`MediaFolder` 新增 `sortTimeSec`（媒体库时间回退值），`FolderCache` 持久化该字段；排序逻辑统一到 `FolderSorting.folderComparator`。

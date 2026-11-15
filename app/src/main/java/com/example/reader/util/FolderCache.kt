@@ -88,7 +88,8 @@ object FolderCache {
                 jsonString("coverPath", folder.coverPath),
                 jsonNumber("coverDateModified", folder.coverDateModified),
                 jsonNumber("coverSize", folder.coverSize),
-                jsonString("coverThumbnailPath", folder.coverThumbnailPath ?: "")
+                jsonString("coverThumbnailPath", folder.coverThumbnailPath ?: ""),
+                jsonNumber("sortTime", folder.sortTimeSec)
             ).joinToString(prefix = "{", postfix = "}")
         }
     }
@@ -112,7 +113,8 @@ object FolderCache {
                 coverPath = obj["coverPath"] ?: "",
                 coverDateModified = obj["coverDateModified"]?.toLongOrNull() ?: 0L,
                 coverSize = obj["coverSize"]?.toLongOrNull() ?: 0L,
-                coverThumbnailPath = thumbnailPath.takeIf { it.isNotEmpty() }
+                coverThumbnailPath = thumbnailPath.takeIf { it.isNotEmpty() },
+                sortTimeSec = obj["sortTime"]?.toLongOrNull() ?: 0L
             )
         }
     }
