@@ -11,10 +11,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.RadioButtonChecked
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +70,10 @@ fun MediaGridScreen(
 ) {
     val state by viewModel.state.collectAsState()
     var showSortMenu by remember { mutableStateOf(false) }
+    var onlyCurrentFolder by remember { mutableStateOf(false) }
+    LaunchedEffect(viewModel.hasVideoFolderSortOverride) {
+        onlyCurrentFolder = mediaType == 3 && viewModel.hasVideoFolderSortOverride
+    }
     val gridState = rememberLazyGridState()
 
     val context = LocalContext.current
@@ -130,7 +137,7 @@ fun MediaGridScreen(
                                 DropdownMenuItem(
                                     text = { Text(label) },
                                     onClick = {
-                                        viewModel.setSortMode(mode)
+                                        viewModel.setSortMode(mode, onlyCurrentFolder = onlyCurrentFolder)
                                         showSortMenu = false
                                     },
                                     leadingIcon = if (mode == state.sortMode) {
@@ -140,12 +147,36 @@ fun MediaGridScreen(
                             }
                             HorizontalDivider()
                             DropdownMenuItem(
-                                text = {
-                                    Text(sortOrderLabel(state.sortMode, state.sortOrder))
-                                },
+                                text = { Text(sortOrderLabel(state.sortMode, state.sortOrder)) },
                                 onClick = {
-                                    viewModel.toggleSortOrder()
+                                    if (onlyCurrentFolder) {
+                                        viewModel.setSortOrder(
+                                            if (state.sortOrder == SortOrder.DESC) SortOrder.ASC else SortOrder.DESC,
+                                            onlyCurrentFolder = true
+                                        )
+                                    } else {
+                                        viewModel.toggleSortOrder()
+                                    }
                                     showSortMenu = false
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("仅当前文件夹") },
+                                onClick = {
+                                    onlyCurrentFolder = !onlyCurrentFolder
+                                    if (onlyCurrentFolder) {
+                                        viewModel.enableCurrentVideoFolderSortOverride()
+                                    } else {
+                                        viewModel.clearCurrentVideoFolderSortOverride()
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (onlyCurrentFolder) Icons.Filled.RadioButtonChecked
+                                        else Icons.Filled.RadioButtonUnchecked,
+                                        contentDescription = if (onlyCurrentFolder) "已启用，仅当前文件夹" else "未启用，仅当前文件夹"
+                                    )
                                 }
                             )
                         }

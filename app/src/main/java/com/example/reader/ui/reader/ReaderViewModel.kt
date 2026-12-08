@@ -24,6 +24,8 @@ import com.example.reader.util.saveSortMode
 import com.example.reader.util.saveSortOrder
 import com.example.reader.util.saveVideoSortMode
 import com.example.reader.util.saveVideoSortOrder
+import com.example.reader.util.saveVideoFolderSortOverride
+import com.example.reader.util.clearVideoFolderSortOverride
 import com.example.reader.util.settingsFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -108,22 +110,28 @@ class ReaderViewModel(
 
     var videoCoverStrategy by mutableStateOf(VideoCoverStrategy.EXACT_1S)
         private set
+    var hasVideoFolderSortOverride by mutableStateOf(false)
+        private set
 
     init {
         if (application != null) {
             // ? read initial sort prefs for this mediaType, then load
             viewModelScope.launch {
                 val initial = application.settingsFlow().first()
-                val modeName = when (mediaType) {
+                val baseModeName = when (mediaType) {
                     1 /* IMAGE */ -> initial.imageSortMode
                     3 /* VIDEO */ -> initial.videoSortMode
                     else -> initial.sortMode
                 }
-                val orderName = when (mediaType) {
+                val baseOrderName = when (mediaType) {
                     1 /* IMAGE */ -> initial.imageSortOrder
                     3 /* VIDEO */ -> initial.videoSortOrder
                     else -> initial.sortOrder
                 }
+                val override = if (mediaType == 3) initial.videoFolderSortOverrides[parentId] else null
+                hasVideoFolderSortOverride = override != null
+                val modeName = override?.first ?: baseModeName
+                val orderName = override?.second ?: baseOrderName
                 _state.value = _state.value.copy(
                     sortMode = try { SortMode.valueOf(modeName) } catch (_: IllegalArgumentException) { SortMode.DATE },
                     sortOrder = try { SortOrder.valueOf(orderName) } catch (_: IllegalArgumentException) { SortOrder.DESC }
@@ -136,18 +144,20 @@ class ReaderViewModel(
             // ? respond to external sort changes (DataStore written by Settings screen)
             viewModelScope.launch {
                 application.settingsFlow().drop(1).collect { settings ->
-                    val newModeName = when (mediaType) {
+                    val baseModeName = when (mediaType) {
                         1 /* IMAGE */ -> settings.imageSortMode
                         3 /* VIDEO */ -> settings.videoSortMode
                         else -> settings.sortMode
                     }
-                    val newOrderName = when (mediaType) {
+                    val baseOrderName = when (mediaType) {
                         1 /* IMAGE */ -> settings.imageSortOrder
                         3 /* VIDEO */ -> settings.videoSortOrder
                         else -> settings.sortOrder
                     }
-                    val newMode = try { SortMode.valueOf(newModeName) } catch (_: IllegalArgumentException) { SortMode.DATE }
-                    val newOrder = try { SortOrder.valueOf(newOrderName) } catch (_: IllegalArgumentException) { SortOrder.DESC }
+                    val override = if (mediaType == 3) settings.videoFolderSortOverrides[parentId] else null
+                    if (mediaType == 3) hasVideoFolderSortOverride = override != null
+                    val newMode = try { SortMode.valueOf(override?.first ?: baseModeName) } catch (_: IllegalArgumentException) { SortMode.DATE }
+                    val newOrder = try { SortOrder.valueOf(override?.second ?: baseOrderName) } catch (_: IllegalArgumentException) { SortOrder.DESC }
                     val s = _state.value
                     val newVideoStrategy = try {
                         VideoCoverStrategy.valueOf(settings.videoCoverStrategy)
@@ -193,20 +203,61 @@ class ReaderViewModel(
         loadMedia()
     }
 
-    fun setSortMode(mode: SortMode) {
+    fun setSortMode(mode: SortMode, onlyCurrentFolder: Boolean = false) {
         _state.value = _state.value.copy(sortMode = mode)
         application?.let { app ->
-            viewModelScope.launch { sortPrefs.saveMode(app, mode.name) }
+            viewModelScope.launch {
+                if (mediaType == 3 && onlyCurrentFolder) {
+                    app.saveVideoFolderSortOverride(parentId, mode.name, _state.value.sortOrder.name)
+                } else if (mediaType == 3) {
+                    app.saveVideoSortMode(mode.name)
+                } else {
+                    sortPrefs.saveMode(app, mode.name)
+                }
+            }
         }
         loadMedia()
     }
 
-    fun setSortOrder(order: SortOrder) {
+    fun setSortOrder(order: SortOrder, onlyCurrentFolder: Boolean = false) {
         _state.value = _state.value.copy(sortOrder = order)
         application?.let { app ->
-            viewModelScope.launch { sortPrefs.saveOrder(app, order.name) }
+            viewModelScope.launch {
+                if (mediaType == 3 && onlyCurrentFolder) {
+                    app.saveVideoFolderSortOverride(parentId, _state.value.sortMode.name, order.name)
+                } else if (mediaType == 3) {
+                    app.saveVideoSortOrder(order.name)
+                } else {
+                    sortPrefs.saveOrder(app, order.name)
+                }
+            }
         }
         loadMedia()
+    }
+
+    fun enableCurrentVideoFolderSortOverride() {
+        if (mediaType != 3) return
+        hasVideoFolderSortOverride = true
+        application?.let { app ->
+            viewModelScope.launch {
+                app.saveVideoFolderSortOverride(parentId, _state.value.sortMode.name, _state.value.sortOrder.name)
+            }
+        }
+    }
+
+    fun clearCurrentVideoFolderSortOverride() {
+        if (mediaType != 3) return
+        hasVideoFolderSortOverride = false
+        application?.let { app ->
+            viewModelScope.launch {
+                app.clearVideoFolderSortOverride(parentId)
+                val settings = app.settingsFlow().first()
+                val mode = runCatching { SortMode.valueOf(settings.videoSortMode) }.getOrDefault(SortMode.DATE)
+                val order = runCatching { SortOrder.valueOf(settings.videoSortOrder) }.getOrDefault(SortOrder.DESC)
+                _state.value = _state.value.copy(sortMode = mode, sortOrder = order)
+                loadMedia()
+            }
+        } ?: loadMedia()
     }
 
     fun toggleSortOrder() {

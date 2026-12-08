@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 /** Folder cover strategy */
 enum class FolderCoverStrategy {
@@ -56,6 +57,7 @@ object PreferenceKeys {
     val COVER_SORT_ORDER = stringPreferencesKey("cover_sort_order")
     val VIDEO_PLAYER_PREFERENCE = stringPreferencesKey("video_player_preference")
     val AUTO_ROUTE_HIGH_RES_TO_SYSTEM = booleanPreferencesKey("auto_route_high_res_to_system")
+    val VIDEO_FOLDER_SORT_OVERRIDES = stringPreferencesKey("video_folder_sort_overrides_v1")
 }
 
 data class AppSettingsData(
@@ -74,7 +76,8 @@ data class AppSettingsData(
     val coverSortMode: String = "DATE",
     val coverSortOrder: String = "DESC",
     val videoPlayerPreference: String = "IN_APP",
-    val autoRouteHighResToSystem: Boolean = false
+    val autoRouteHighResToSystem: Boolean = false,
+    val videoFolderSortOverrides: Map<Long, Pair<String, String>> = emptyMap()
 )
 
 fun Context.settingsFlow(): Flow<AppSettingsData> = dataStore.data.map { prefs ->
@@ -94,9 +97,24 @@ fun Context.settingsFlow(): Flow<AppSettingsData> = dataStore.data.map { prefs -
         coverSortMode = prefs[PreferenceKeys.COVER_SORT_MODE] ?: "DATE",
         coverSortOrder = prefs[PreferenceKeys.COVER_SORT_ORDER] ?: "DESC",
         videoPlayerPreference = prefs[PreferenceKeys.VIDEO_PLAYER_PREFERENCE] ?: "IN_APP",
-        autoRouteHighResToSystem = prefs[PreferenceKeys.AUTO_ROUTE_HIGH_RES_TO_SYSTEM] ?: false
+        autoRouteHighResToSystem = prefs[PreferenceKeys.AUTO_ROUTE_HIGH_RES_TO_SYSTEM] ?: false,
+        videoFolderSortOverrides = parseVideoFolderSortOverrides(prefs[PreferenceKeys.VIDEO_FOLDER_SORT_OVERRIDES])
     )
 }
+
+private fun parseVideoFolderSortOverrides(raw: String?): Map<Long, Pair<String, String>> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    return try {
+        val json = JSONObject(raw)
+        json.keys().asSequence().mapNotNull { key ->
+            key.toLongOrNull()?.let { id ->
+                val value = json.optJSONObject(key) ?: return@mapNotNull null
+                id to (value.optString("mode", "DATE") to value.optString("order", "DESC"))
+            }
+        }.toMap()
+    } catch (_: Exception) { emptyMap() }
+}
+
 
 suspend fun Context.saveThemeMode(mode: Int) {
     dataStore.edit { prefs -> prefs[PreferenceKeys.THEME_MODE] = mode }
@@ -159,4 +177,28 @@ suspend fun Context.saveVideoPlayerPreference(preference: String) {
 
 suspend fun Context.saveAutoRouteHighResToSystem(enabled: Boolean) {
     dataStore.edit { prefs -> prefs[PreferenceKeys.AUTO_ROUTE_HIGH_RES_TO_SYSTEM] = enabled }
+}
+
+suspend fun Context.saveVideoFolderSortOverride(parentId: Long, mode: String, order: String) {
+    dataStore.edit { prefs ->
+        val overrides = parseVideoFolderSortOverrides(prefs[PreferenceKeys.VIDEO_FOLDER_SORT_OVERRIDES]).toMutableMap()
+        overrides[parentId] = mode to order
+        prefs[PreferenceKeys.VIDEO_FOLDER_SORT_OVERRIDES] = JSONObject().apply {
+            overrides.forEach { (id, value) ->
+                put(id.toString(), JSONObject().put("mode", value.first).put("order", value.second))
+            }
+        }.toString()
+    }
+}
+
+suspend fun Context.clearVideoFolderSortOverride(parentId: Long) {
+    dataStore.edit { prefs ->
+        val overrides = parseVideoFolderSortOverrides(prefs[PreferenceKeys.VIDEO_FOLDER_SORT_OVERRIDES]).toMutableMap()
+        overrides.remove(parentId)
+        prefs[PreferenceKeys.VIDEO_FOLDER_SORT_OVERRIDES] = JSONObject().apply {
+            overrides.forEach { (id, value) ->
+                put(id.toString(), JSONObject().put("mode", value.first).put("order", value.second))
+            }
+        }.toString()
+    }
 }
