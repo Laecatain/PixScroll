@@ -61,7 +61,8 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
     private val memoryCache = object : LruCache<String, Bitmap>(MEMORY_CACHE_MAX_BYTES) {
         override fun sizeOf(key: String, bitmap: Bitmap): Int = bitmap.allocationByteCount
         override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
-            oldValue.recycle()
+            // Do not recycle here: LruCache callbacks race with get()+copy() and callers
+            // may still be reading the value. Bitmap native memory is reclaimed by GC.
         }
     }
 
