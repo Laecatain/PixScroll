@@ -15,6 +15,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -42,6 +43,7 @@ class SearchViewModel(
     val state: StateFlow<SearchState> = _state.asStateFlow()
 
     private var searchJob: Job? = null
+    private var searchGeneration = 0L
 
     private val searchCache = object : LinkedHashMap<String, SearchState>(20, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SearchState>?): Boolean {
@@ -49,8 +51,19 @@ class SearchViewModel(
         }
     }
 
+    init {
+        viewModelScope.launch {
+            repository.mediaStoreChanges.collect {
+                synchronized(searchCache) { searchCache.clear() }
+                val query = _state.value.query
+                if (query.isNotBlank()) onQueryChange(query)
+            }
+        }
+    }
+
     fun onQueryChange(query: String) {
         searchJob?.cancel()
+        val generation = ++searchGeneration
         if (query.isBlank()) {
             _state.value = SearchState()
             return
@@ -60,7 +73,7 @@ class SearchViewModel(
         val key = trimmedQuery.lowercase()
         val cached: SearchState? = synchronized(searchCache) { searchCache[key] }
         if (cached != null) {
-            _state.value = cached.copy(isLoading = false)
+            _state.value = cached.copy(query = query, isLoading = false)
             return
         }
 
@@ -72,39 +85,45 @@ class SearchViewModel(
             delay(300)
             val trimmedQuery = query.trim()
             try {
-                val (folders, mediaItems) = coroutineScope {
+                val (foldersResult, mediaResult) = coroutineScope {
                     val foldersDeferred = async {
                         try {
-                            repository.searchFolders(trimmedQuery).first()
+                            Result.success(repository.searchFolders(trimmedQuery).first())
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            emptyList<MediaFolder>()
+                            Result.failure<List<MediaFolder>>(e)
                         }
                     }
                     val mediaDeferred = async {
                         try {
-                            repository.searchMedia(trimmedQuery).first()
+                            Result.success(repository.searchMedia(trimmedQuery).first())
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            emptyList<MediaItem>()
+                            Result.failure<List<MediaItem>>(e)
                         }
                     }
                     Pair(foldersDeferred.await(), mediaDeferred.await())
                 }
+                val folders = foldersResult.getOrDefault(emptyList())
+                val mediaItems = mediaResult.getOrDefault(emptyList())
+                val errors = listOfNotNull(foldersResult.exceptionOrNull(), mediaResult.exceptionOrNull())
+                if (generation != searchGeneration) return@launch
                 val newState = _state.value.copy(
                     folderResults = folders,
                     videoResults = mediaItems.filter { it.isVideo },
                     imageResults = mediaItems.filter { !it.isVideo },
                     results = mediaItems,
-                    isLoading = false, hasSearched = true, error = null
+                    isLoading = false, hasSearched = true,
+                    error = errors.joinToString("；") { it.message ?: "搜索失败" }.ifEmpty { null }
                 )
                 synchronized(searchCache) { searchCache[trimmedQuery.lowercase()] = newState }
                 _state.value = newState
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (generation != searchGeneration) return@launch
                 _state.value = _state.value.copy(
                     isLoading = false, error = e.message ?: "搜索失败", hasSearched = true
                 )

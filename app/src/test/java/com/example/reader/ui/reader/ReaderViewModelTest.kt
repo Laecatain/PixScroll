@@ -96,7 +96,14 @@ class ReaderViewModelTest {
         val vm = ReaderViewModel(repo, parentId = 1L)
 
         vm.setCurrentIndex(5)
-        assertEquals(5, vm.state.value.currentIndex)
+        assertEquals(1, vm.state.value.currentIndex)
+    }
+
+    @Test
+    fun `setCurrentIndex on empty list resets to zero`() {
+        val vm = ReaderViewModel(FakeMediaRepository(), parentId = 1L)
+        vm.setCurrentIndex(5)
+        assertEquals(0, vm.state.value.currentIndex)
     }
 
     @Test
@@ -117,7 +124,7 @@ class ReaderViewModelTest {
         val vm = ReaderViewModel(repo, parentId = 1L)
 
         vm.setCurrentIndex(Int.MAX_VALUE)
-        assertEquals(Int.MAX_VALUE, vm.state.value.currentIndex)
+        assertEquals(1, vm.state.value.currentIndex)
     }
 
     @Test
@@ -127,8 +134,7 @@ class ReaderViewModelTest {
         val vm = ReaderViewModel(repo, parentId = 1L)
 
         vm.setCurrentIndex(-1)
-        assertEquals(-1, vm.state.value.currentIndex)
-        // ViewModel does not clamp; clamping is at UI layer (SliderUtils.clampSliderTarget)
+        assertEquals(0, vm.state.value.currentIndex)
     }
 
     @Test
@@ -171,7 +177,7 @@ class ReaderViewModelTest {
         repo.mediaItems = mapOf(1L to testItems)
         val vm = ReaderViewModel(repo, parentId = 1L, initialIndex = 42)
 
-        assertEquals(42, vm.state.value.currentIndex)
+        assertEquals(1, vm.state.value.currentIndex)
     }
 
     // ?? currentIndex preserved across mode switch ??

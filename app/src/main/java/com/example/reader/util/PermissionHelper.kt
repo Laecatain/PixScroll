@@ -23,4 +23,10 @@ object PermissionHelper {
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
         }
     }
+
+    fun hasAnyPermission(context: Context): Boolean {
+        return requiredPermissions.any {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
 }

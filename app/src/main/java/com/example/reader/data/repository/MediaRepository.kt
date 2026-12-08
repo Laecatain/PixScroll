@@ -142,6 +142,11 @@ class AndroidMediaRepository(
             true,
             object : ContentObserver(Handler(Looper.getMainLooper())) {
                 override fun onChange(selfChange: Boolean) {
+                    // MediaStore mutations invalidate every derived snapshot. Searches must
+                    // fall back to the resolver until the next folder scan rebuilds them.
+                    allFoldersCache = null
+                    cachedHiddenParents = null
+                    searchIndex.clear()
                     _mediaStoreChanges.tryEmit(Unit)
                 }
             }
@@ -549,7 +554,7 @@ class AndroidMediaRepository(
                 }
             }
             val scanDeferred = async {
-                findUnindexedFiles(rootPath, knownItems, cacheDir, mediaType)
+                findUnindexedFiles(rootPath, knownItems, cacheDir, mediaType, folderParentId = parentId)
             }
             staleDeferred.await() to scanDeferred.await()
         }
@@ -901,7 +906,8 @@ class AndroidMediaRepository(
         knownItems: Map<String, MediaItem>,
         cacheDir: File?,
         mediaType: Int? = null,
-        preloadedCache: MutableMap<String, DimensionRecord>? = null
+        preloadedCache: MutableMap<String, DimensionRecord>? = null,
+        folderParentId: Long = 0L
     ): FolderScanResult {
         val cache = preloadedCache ?: if (cacheDir != null) MediaDimensionsCache.load(cacheDir) else null
         val recordsToSave = if (cacheDir != null) mutableMapOf<String, DimensionRecord>() else null
@@ -952,7 +958,7 @@ class AndroidMediaRepository(
                         size = info.size,
                         dateModified = info.modifiedSec,
                         folderPath = info.path,
-                        parentId = 0,
+                        parentId = folderParentId,
                         orientation = 0,
                         mediaType = if (isVideo2) MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
                             else MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE,

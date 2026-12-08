@@ -54,14 +54,15 @@ private const val AUTO_ROUTE_THRESHOLD_PX = 1440
 object Routes {
     const val FOLDER_LIST = "folder_list"
     const val MEDIA_GRID = "media_grid/{parentId}?type={type}"
-    const val READER = "reader/{parentId}/{initialIndex}?type={type}"
+    const val READER = "reader/{parentId}/{initialIndex}?type={type}&targetUri={targetUri}"
     const val VIDEO_PLAYER = "video_player/{videoUri}?thumbnailPath={thumbnailPath}"
     const val SETTINGS = "settings"
     const val SEARCH = "search"
     const val ABOUT = "about"
 
     fun mediaGrid(parentId: Long, mediaType: Int = 0) = "media_grid/$parentId?type=$mediaType"
-    fun reader(parentId: Long, initialIndex: Int = 0, mediaType: Int = 0) = "reader/$parentId/$initialIndex?type=$mediaType"
+    fun reader(parentId: Long, initialIndex: Int = 0, mediaType: Int = 0, targetUri: String? = null) =
+        "reader/$parentId/$initialIndex?type=$mediaType&targetUri=${targetUri?.let { Uri.encode(it) } ?: ""}"
     fun videoPlayer(videoUri: String, thumbnailPath: String? = null) =
         "video_player/${Uri.encode(videoUri)}?thumbnailPath=${thumbnailPath?.let { Uri.encode(it) } ?: ""}"
 }
@@ -137,17 +138,20 @@ fun NavGraph(navController: NavHostController) {
             arguments = listOf(
                 navArgument("parentId") { type = NavType.LongType },
                 navArgument("initialIndex") { type = NavType.IntType; defaultValue = 0 },
-                navArgument("type") { type = NavType.IntType; defaultValue = 0 }
+                navArgument("type") { type = NavType.IntType; defaultValue = 0 },
+                navArgument("targetUri") { type = NavType.StringType; defaultValue = "" }
             )
         ) { backStackEntry ->
             val parentId = backStackEntry.arguments?.getLong("parentId") ?: return@composable
             val initialIndex = backStackEntry.arguments?.getInt("initialIndex") ?: 0
+            val targetUri = backStackEntry.arguments?.getString("targetUri")?.ifEmpty { null }
             val localScope = rememberCoroutineScope()
             val rawMediaType = backStackEntry.arguments?.getInt("type") ?: 0
             val mediaType = rawMediaType.takeIf { it != 0 }
             ReaderScreen(
                 parentId = parentId,
                 initialIndex = initialIndex,
+                targetUri = targetUri,
                 mediaType = mediaType,
                 onBack = { navController.safePopBackStack() },
                 onVideoClick = { item ->
@@ -193,7 +197,8 @@ fun NavGraph(navController: NavHostController) {
                         Routes.reader(
                             item.parentId,
                             0,
-                            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+                            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE,
+                            item.uri?.toString()
                         )
                     )
                 },

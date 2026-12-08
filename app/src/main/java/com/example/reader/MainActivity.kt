@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -44,8 +45,9 @@ class MainActivity : ComponentActivity() {
                     surfaceVariant = Color(0xFF121212)
                 )
             }
+            val hasAnyPermission = permissionsState.permissions.any { it.status.isGranted }
             MaterialTheme(colorScheme = colorScheme) {
-                if (permissionsState.allPermissionsGranted) {
+                if (hasAnyPermission) {
                     NavGraph(navController = navController)
                 } else {
                     PermissionScreen(

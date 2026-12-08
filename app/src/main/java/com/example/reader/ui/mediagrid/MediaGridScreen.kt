@@ -77,7 +77,10 @@ fun MediaGridScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) isNavigating = false
+            if (event == Lifecycle.Event.ON_RESUME) {
+            isNavigating = false
+            viewModel.resumeWork()
+        }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }

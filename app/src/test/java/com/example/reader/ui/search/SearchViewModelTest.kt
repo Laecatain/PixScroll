@@ -18,6 +18,7 @@ import org.junit.Test
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -108,6 +109,16 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun `cache hit keeps current input text`() = runTest {
+        val repo = FakeMediaRepository()
+        val vm = SearchViewModel(repo)
+        vm.onQueryChange("cam")
+        advanceUntilIdle()
+        vm.onQueryChange("cam ")
+        assertEquals("cam ", vm.state.value.query)
+    }
+
+    @Test
     fun `clearSearch resets to default state`() = runTest {
         val repo = FakeMediaRepository()
         val vm = SearchViewModel(repo)
@@ -145,7 +156,7 @@ class SearchViewModelTest {
         val state = vm.state.value
         assertTrue(state.hasSearched)
         assertFalse(state.isLoading)
-        assertNull(state.error)  // parallel search isolates errors
+        assertNotNull(state.error)
         assertTrue(state.folderResults.isNotEmpty())  // folder search still succeeded
     }
 

@@ -24,6 +24,7 @@ import com.example.reader.data.model.MediaItem
 fun ReaderScreen(
     parentId: Long,
     initialIndex: Int = 0,
+    targetUri: String? = null,
     mediaType: Int? = null,
     onBack: () -> Unit,
     onVideoClick: (MediaItem) -> Unit,
@@ -32,7 +33,8 @@ fun ReaderScreen(
             LocalContext.current.applicationContext as Application,
             parentId,
             initialIndex,
-            mediaType
+            mediaType,
+            targetUri
         )
     )
 ) {

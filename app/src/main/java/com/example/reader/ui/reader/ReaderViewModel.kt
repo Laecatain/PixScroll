@@ -89,7 +89,8 @@ class ReaderViewModel(
     private val parentId: Long,
     private val initialIndex: Int = 0,
     private val application: Application? = null,
-    private val mediaType: Int? = null
+    private val mediaType: Int? = null,
+    private val targetUri: String? = null
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(ReaderState(currentIndex = initialIndex))
@@ -186,6 +187,12 @@ class ReaderViewModel(
         isFrozen = true
     }
 
+    fun resumeWork() {
+        if (!isFrozen) return
+        isFrozen = false
+        loadMedia()
+    }
+
     fun setSortMode(mode: SortMode) {
         _state.value = _state.value.copy(sortMode = mode)
         application?.let { app ->
@@ -237,7 +244,11 @@ class ReaderViewModel(
                     val reconciledIndex = if (isFirstEmission) {
                         isFirstEmission = false
                         if (prevState.mediaItems.isEmpty()) {
-                            prevState.currentIndex
+                            val targetIndex = targetUri?.let { uri ->
+                                items.indexOfFirst { it.uri?.toString() == uri }.takeIf { it >= 0 }
+                            }
+                            (targetIndex ?: prevState.currentIndex)
+                                .coerceIn(0, (items.size - 1).coerceAtLeast(0))
                         } else {
                             val found = prevUri?.let { uri ->
                                 items.indexOfFirst { it.uri?.toString() == uri }
@@ -323,7 +334,9 @@ class ReaderViewModel(
     }
 
     fun setCurrentIndex(index: Int) {
-        _state.value = _state.value.copy(currentIndex = index)
+        val items = _state.value.mediaItems
+        val safeIndex = if (items.isEmpty()) 0 else index.coerceIn(0, items.lastIndex)
+        _state.value = _state.value.copy(currentIndex = safeIndex)
     }
 
     fun switchMode(mode: ReaderMode) {
@@ -334,7 +347,8 @@ class ReaderViewModel(
         private val application: Application,
         private val parentId: Long,
         private val initialIndex: Int = 0,
-        private val mediaType: Int? = null
+        private val mediaType: Int? = null,
+        private val targetUri: String? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -343,7 +357,8 @@ class ReaderViewModel(
                 parentId,
                 initialIndex,
                 application,
-                mediaType
+                mediaType,
+                targetUri
             ) as T
         }
     }
