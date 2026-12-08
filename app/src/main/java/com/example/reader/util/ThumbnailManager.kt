@@ -78,17 +78,24 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
         strategy: VideoCoverStrategy = VideoCoverStrategy.EXACT_1S
     ): Bitmap? {
         val key = cacheKey(path, lastModified, size, strategy)
-        // 1. L1 内存命中
-        memoryCache.get(key)?.let { return it }
+        // 1. L1 内存命中：返回独立副本，避免调用方持有的 Bitmap 被 LRU 淘汰回调 recycle。
+        memoryCache.get(key)?.let { cached ->
+            return cached.copy(Bitmap.Config.RGB_565, false)
+        }
         // 2. L2 磁盘命中 → 解码并升温 L1
         val file = File(thumbDir, "$key.jpg")
         if (file.exists()) {
             val bitmap = BitmapFactory.decodeFile(file.absolutePath)
             if (bitmap != null) {
                 val cached = bitmap.copy(Bitmap.Config.RGB_565, false)
-                if (cached != null) memoryCache.put(key, cached)
+                if (cached != null) {
+                    memoryCache.put(key, cached)
+                    bitmap.recycle() // 仅在副本创建成功后释放原始 Bitmap
+                    return cached.copy(Bitmap.Config.RGB_565, false)
+                }
+                return bitmap
             }
-            return bitmap
+            return null
         }
         return null
     }

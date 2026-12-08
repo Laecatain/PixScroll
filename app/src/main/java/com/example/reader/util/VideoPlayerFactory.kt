@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.util.Log
 import androidx.media3.common.Format
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -13,9 +14,12 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector as Media3CodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 
 object VideoPlayerFactory {
     private const val TAG = "VideoPlayer"
@@ -70,6 +74,7 @@ object VideoPlayerFactory {
     fun create(context: Context): ExoPlayer =
         create(context, videoWidth = 0, videoHeight = 0, isLowRam = false)
 
+    @OptIn(UnstableApi::class)
     fun create(
         context: Context,
         videoWidth: Int = 0,
@@ -132,10 +137,18 @@ object VideoPlayerFactory {
                 "bufferForPlaybackAfterRebufferMs=$rebufferBuffer"
         )
 
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setTsExtractorFlags(
+                DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
+            )
+        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, extractorsFactory)
+
         return ExoPlayer.Builder(appContext)
             .setRenderersFactory(renderersFactory)
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
+            .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
                 setSeekParameters(SeekParameters.CLOSEST_SYNC)
