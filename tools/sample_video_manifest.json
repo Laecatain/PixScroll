@@ -1,0 +1,7 @@
+{
+  "videos": [
+    {"mediaKey":"content://media/1","name":"[番剧] Mecha S01E03 1080p [中字].mp4","path":"/Download/Anime/[番剧] Mecha S01E03 1080p [中字].mp4","size":734003200,"width":1920,"height":1080,"dateModified":1760000000},
+    {"mediaKey":"content://media/2","name":"IMG_20250101_旅行.mp4","path":"/DCIM/Camera/IMG_20250101_旅行.mp4","size":3145728000,"width":1080,"height":1920,"dateModified":1760000100},
+    {"mediaKey":"content://media/3","name":"unknown_clip.mp4","path":"/Movies/Misc/unknown_clip.mp4","size":1000000,"width":1280,"height":720,"dateModified":1760000200}
+  ]
+}

@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 1,
+  "classifierVersion": "rules-v2",
+  "results": [
+    {
+      "mediaKey": "content://media/1",
+      "name": "[番剧] Mecha S01E03 1080p [中字].mp4",
+      "path": "/Download/Anime/[番剧] Mecha S01E03 1080p [中字].mp4",
+      "size": 734003200,
+      "dateModified": 1760000000,
+      "primaryLabel": "ANIMATION",
+      "labels": [
+        {
+          "id": "ANIMATION",
+          "dimension": "内容形态",
+          "confidence": 0.82,
+          "source": "RULE",
+          "evidence": [
+            "anime",
+            "番剧"
+          ]
+        },
+        {
+          "id": "ANIME_SERIES",
+          "dimension": "二次元细分",
+          "confidence": 0.9,
+          "source": "RULE",
+          "evidence": [
+            "season_episode_pattern",
+            "番剧"
+          ]
+        },
+        {
+          "id": "SUBTITLED",
+          "dimension": "二次元细分",
+          "confidence": 0.9,
+          "source": "RULE",
+          "evidence": [
+            "中字"
+          ]
+        },
+        {
+          "id": "DOWNLOAD",
+          "dimension": "来源",
+          "confidence": 0.9,
+          "source": "RULE",
+          "evidence": [
+            "download"
+          ]
+        },
+        {
+          "id": "HORIZONTAL",
+          "dimension": "技术属性",
+          "confidence": 0.99,
+          "source": "RULE",
+          "evidence": [
+            "ratio=1920:1080"
+          ]
+        },
+        {
+          "id": "HD",
+          "dimension": "技术属性",
+          "confidence": 0.99,
+          "source": "RULE",
+          "evidence": [
+            "longestEdge=1920"
+          ]
+        }
+      ],
+      "status": "AUTO",
+      "classifierVersion": "rules-v2"
+    },
+    {
+      "mediaKey": "content://media/2",
+      "name": "IMG_20250101_旅行.mp4",
+      "path": "/DCIM/Camera/IMG_20250101_旅行.mp4",
+      "size": 3145728000,
+      "dateModified": 1760000100,
+      "primaryLabel": "UNKNOWN",
+      "labels": [
+        {
+          "id": "TRAVEL",
+          "dimension": "题材/场景",
+          "confidence": 0.82,
+          "source": "RULE",
+          "evidence": [
+            "旅行"
+          ]
+        },
+        {
+          "id": "CAMERA",
+          "dimension": "来源",
+          "confidence": 0.9,
+          "source": "RULE",
+          "evidence": [
+            "camera",
+            "dcim",
+            "img_"
+          ]
+        },
+        {
+          "id": "VERTICAL",
+          "dimension": "技术属性",
+          "confidence": 0.99,
+          "source": "RULE",
+          "evidence": [
+            "ratio=1080:1920"
+          ]
+        },
+        {
+          "id": "HD",
+          "dimension": "技术属性",
+          "confidence": 0.99,
+          "source": "RULE",
+          "evidence": [
+            "longestEdge=1920"
+          ]
+        },
+        {
+          "id": "LARGE_FILE",
+          "dimension": "技术属性",
+          "confidence": 0.99,
+          "source": "RULE",
+          "evidence": [
+            "size>=2GiB"
+          ]
+        }
+      ],
+      "status": "REVIEW",
+      "classifierVersion": "rules-v2"
+    },
+    {
+      "mediaKey": "content://media/3",
+      "name": "unknown_clip.mp4",
+      "path": "/Movies/Misc/unknown_clip.mp4",
+      "size": 1000000,
+      "dateModified": 1760000200,
+      "primaryLabel": "UNKNOWN",
+      "labels": [
+        {
+          "id": "HORIZONTAL",
+          "dimension": "技术属性",
+          "confidence": 0.99,
+          "source": "RULE",
+          "evidence": [
+            "ratio=1280:720"
+          ]
+        }
+      ],
+      "status": "REVIEW",
+      "classifierVersion": "rules-v2"
+    }
+  ]
+}
