@@ -1,0 +1,136 @@
+"""Desktop-only visual classification for a small, explicitly selected video batch."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+from uuid import uuid4
+
+if __package__:
+    from .classify_video_manifest import CLASSIFIER_VERSION, classify
+    from .video_manifest_io import MAX_JSON_BYTES, read_json, validate_rows
+    from .visual_video_tags import LocalVisualTagger, TAGS, sample_frames
+else:
+    from classify_video_manifest import CLASSIFIER_VERSION, classify
+    from video_manifest_io import MAX_JSON_BYTES, read_json, validate_rows
+    from visual_video_tags import LocalVisualTagger, TAGS, sample_frames
+
+VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".3gp", ".flv", ".wmv", ".mpg", ".mpeg"}
+
+
+def plan(videos, root):
+    validate_rows(videos, "videos", limit=50)
+    work, seen, seen_files = [], set(), set()
+    for index, video in enumerate(videos):
+        try:
+            result = classify(video)
+            if video.get("path") is not None and video.get("folderPath") is not None and video["path"] != video["folderPath"]:
+                raise ValueError("path and folderPath disagree")
+            alias = video.get("desktopFile")
+            if not isinstance(alias, str) or not alias.strip():
+                raise ValueError("desktopFile must be a non-empty relative video path")
+            path = Path(alias)
+            if path.anchor or ":" in alias or ".." in path.parts:
+                raise ValueError("desktopFile must be relative to the selected video directory")
+            path = (root / path).resolve()
+            if not path.is_relative_to(root) or path.suffix.lower() not in VIDEO_SUFFIXES or not path.is_file():
+                raise ValueError("desktopFile must resolve to an existing local video inside the selected directory")
+            key = result["mediaKey"] or result["path"]
+            if not key or key in seen:
+                raise ValueError("each row needs a unique media key or original path")
+            seen.add(key)
+            stat = path.stat()
+            file_key = (stat.st_dev, stat.st_ino) if stat.st_ino else path
+            if file_key in seen_files:
+                raise ValueError("a desktop video cannot be assigned to multiple rows")
+            seen_files.add(file_key)
+            if result["size"] and stat.st_size != result["size"]:
+                raise ValueError("desktop copy size differs from the manifest")
+            work.append((path, result))
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise ValueError(f"videos[{index}]: {exc}") from exc
+    return work
+
+
+def analyze(work, frames_for, tagger, face_extractor=None, grouper=None, *, requested_frames=3):
+    if (face_extractor is None) != (grouper is None):
+        raise ValueError("face extractor and grouper must be supplied together")
+    observations = {}
+    results = []
+    for index, (path, result) in enumerate(work):
+        votes, decoded = Counter(), 0
+        vectors = []
+        for frame in frames_for(path):
+            decoded += 1
+            votes.update(tagger.tags(frame))
+            if face_extractor is not None:
+                vectors.extend(face_extractor.extract(frame)[:4])
+        results.append({**result, "visualAnalysis": {
+            "status": ("NO_FRAMES" if not decoded else
+                       "LIMITED_SAMPLE" if decoded < requested_frames else "ANALYZED"),
+            "sampledFrames": decoded, "requestedFrames": requested_frames,
+            "tags": [{"id": tag, "displayName": TAGS[tag], "supportFrames": votes[tag],
+                      "status": "SUGGESTED" if votes[tag] >= 2 else "REVIEW"} for tag in sorted(votes)]
+        }})
+        if face_extractor is not None:
+            observations[str(index)] = vectors
+    if grouper is not None:
+        groups = grouper(observations)
+        for index, result in enumerate(results):
+            result["personGroupCandidates"] = groups.get(str(index), [])
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("video_root", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--model", required=True, help="Exact installed local Ollama vision model name")
+    parser.add_argument("--frames", type=int, choices=range(1, 6), default=3)
+    parser.add_argument("--port", type=int, default=11434)
+    parser.add_argument("--face-detector", type=Path, help="Opt in with a local YuNet ONNX file")
+    parser.add_argument("--face-recognizer", type=Path, help="Opt in with a local SFace ONNX file")
+    args = parser.parse_args()
+    if bool(args.face_detector) != bool(args.face_recognizer):
+        parser.error("supply both face model files or neither")
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be between 1 and 65535")
+    try:
+        if args.output.exists():
+            raise ValueError("output already exists")
+        root = args.video_root.resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("video_root must be a directory")
+        data = read_json(args.manifest)
+        work = plan(data.get("videos") if isinstance(data, dict) else data, root)
+        import cv2
+        tagger = LocalVisualTagger(cv2, args.model, args.port)
+        extractor = grouper = None
+        if args.face_detector:
+            if __package__:
+                from .visual_face_groups import FaceExtractor, group_faces
+            else:
+                from visual_face_groups import FaceExtractor, group_faces
+            extractor, grouper = FaceExtractor(args.face_detector, args.face_recognizer), group_faces
+        try:
+            results = analyze(work, lambda path: sample_frames(cv2, path, args.frames), tagger, extractor, grouper,
+                              requested_frames=args.frames)
+        except cv2.error as exc:
+            raise ValueError("OpenCV could not decode or analyze a sampled frame") from exc
+        report = {"schemaVersion": 1, "classifierVersion": CLASSIFIER_VERSION,
+                  "visualModel": args.model, "visualPipelineVersion": 1, "results": results}
+        if extractor is not None:
+            report["personGrouping"] = {"scope": uuid4().hex, "status": "REVIEW", "method": "yunet-sface-v1"}
+        encoded = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(encoded) > MAX_JSON_BYTES:
+            raise ValueError("report exceeds 32 MiB")
+        with args.output.open("xb") as stream:
+            stream.write(encoded)
+    except ImportError as exc:
+        parser.exit(2, f"Missing desktop dependency: {exc}\n")
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(2, f"Visual analysis failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

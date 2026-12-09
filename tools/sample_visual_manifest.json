@@ -1,0 +1,6 @@
+{
+  "videos": [
+    {"name":"example-a.mp4", "path":"/Movies/example-a.mp4", "desktopFile":"example-a.mp4"},
+    {"name":"example-b.mp4", "path":"/Movies/example-b.mp4", "desktopFile":"example-b.mp4"}
+  ]
+}

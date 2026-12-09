@@ -1,0 +1,138 @@
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from tools.analyze_video_visuals import analyze, main, plan
+from tools.preview_video_classification_import import preview
+from tools.visual_face_groups import group_faces
+from tools.visual_video_tags import LocalVisualTagger, accepted_tags, frame_positions, sample_frames
+
+
+class VisualExperimentTest(unittest.TestCase):
+    def test_tag_allowlist_and_sampling(self):
+        self.assertEqual(accepted_tags({'tags': ['WHITE_HAIR', 'WHITE_HAIR', '姓名示例', 1]}), {'WHITE_HAIR'})
+        self.assertEqual(frame_positions(100, 3), [25, 50, 75])
+        self.assertEqual(frame_positions(1, 5), [0])
+
+    def test_nonseekable_video_falls_back_to_first_frame(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        frame = SimpleNamespace(size=1, shape=(32, 32, 3))
+        first = Mock()
+        first.isOpened.return_value = True
+        first.get.return_value = 100
+        first.set.return_value = False
+        second = Mock()
+        second.isOpened.return_value = True
+        second.read.return_value = (True, frame)
+        cv = SimpleNamespace(VideoCapture=Mock(side_effect=[first, second]),
+                             CAP_PROP_FRAME_COUNT=1, CAP_PROP_POS_FRAMES=2)
+        self.assertEqual(list(sample_frames(cv, Path('sample.mp4'), 3)), [frame])
+        first.release.assert_called_once()
+        second.release.assert_called_once()
+
+    def test_rejects_remote_model_alias(self):
+        with patch.object(LocalVisualTagger, 'request', return_value={'models': [
+            {'name': 'alias:latest', 'remote_host': 'remote'}]}):
+            with self.assertRaises(ValueError):
+                LocalVisualTagger(None, 'alias:latest')
+
+    def test_local_chat_request_only_keeps_known_tags(self):
+        from types import SimpleNamespace
+        cv = SimpleNamespace(imencode=lambda suffix, frame: (True, SimpleNamespace(tobytes=lambda: b'frame')))
+        with patch.object(LocalVisualTagger, 'request', side_effect=[
+            {'models': [{'name': 'sample:latest'}]},
+            {'message': {'content': '{"tags":["CAT_EARS","name not allowed"]}'}},
+        ]) as request:
+            tagger = LocalVisualTagger(cv, 'sample:latest')
+            self.assertEqual(tagger.tags(object()), {'CAT_EARS'})
+        path, body = request.call_args.args
+        self.assertEqual(path, '/api/chat')
+        self.assertEqual(body['messages'][0]['images'], ['ZnJhbWU='])
+
+    def test_only_selected_local_paths(self):
+        root = Path.cwd().resolve()
+        for path in ('../outside.mp4', 'https://host/video.mp4', '/outside.mp4'):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                plan([{'desktopFile': path, 'mediaKey': 'sample'}], root)
+
+    def test_rejects_reusing_desktop_video_for_distinct_rows(self):
+        class FakePath:
+            suffix = '.mp4'
+
+            def is_relative_to(self, root):
+                return True
+
+            def is_file(self):
+                return True
+
+            def stat(self):
+                from types import SimpleNamespace
+                return SimpleNamespace(st_dev=1, st_ino=2, st_size=100)
+
+        root = Path.cwd().resolve()
+        with patch.object(type(root), 'resolve', return_value=FakePath()):
+            with self.assertRaisesRegex(ValueError, 'multiple rows'):
+                plan([{'desktopFile': 'a.mp4', 'mediaKey': 'a'},
+                      {'desktopFile': 'b.mp4', 'mediaKey': 'b'}], root)
+
+    def test_report_contains_only_tags_and_anonymous_ids(self):
+        class Tagger:
+            def tags(self, frame):
+                return {'WHITE_HAIR', 'STAGE'} if frame == 'a' else {'WHITE_HAIR'}
+
+        class Faces:
+            def extract(self, frame):
+                return [(1.0, 0.0)] if frame == 'a' else []
+
+        rows = analyze([('first', {'mediaKey': 'one'}), ('second', {'mediaKey': 'two'}),
+                        ('missing', {'mediaKey': 'three'})],
+                       lambda path: ['a', 'b'] if path != 'missing' else [], Tagger(), Faces(), group_faces)
+        self.assertEqual(rows[0]['personGroupCandidates'], rows[1]['personGroupCandidates'])
+        self.assertEqual(len(rows[0]['personGroupCandidates']), 1)
+        self.assertEqual(rows[2]['personGroupCandidates'], [])
+        self.assertEqual(rows[2]['visualAnalysis']['status'], 'NO_FRAMES')
+        self.assertEqual(rows[0]['visualAnalysis']['status'], 'LIMITED_SAMPLE')
+        self.assertEqual(rows[0]['visualAnalysis']['sampledFrames'], 2)
+        self.assertEqual({x['id']: x['status'] for x in rows[0]['visualAnalysis']['tags']},
+                         {'WHITE_HAIR': 'SUGGESTED', 'STAGE': 'REVIEW'})
+        self.assertNotIn('1.0', json.dumps(rows))
+
+    def test_cli_report_remains_compatible_with_matching_preview(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        video = {'path': '/Movies/a.mp4', 'name': 'a.mp4', 'size': 100,
+                 'dateModified': 123, 'mediaKey': 'sample', 'desktopFile': 'a.mp4'}
+        result = {'mediaKey': 'sample', 'name': 'a.mp4', 'path': '/Movies/a.mp4',
+                  'size': 100, 'dateModified': 123}
+        output = BytesIO()
+        cv = SimpleNamespace(error=RuntimeError)
+        # Keep the bytes observable after the mocked file context exits.
+        with patch.dict('sys.modules', {'cv2': cv}), patch('sys.argv', [
+            'visual', 'input.json', '.', 'output.json', '--model', 'sample:latest',
+        ]), patch('tools.analyze_video_visuals.read_json', return_value=[video]), patch(
+            'tools.analyze_video_visuals.plan', return_value=[('a.mp4', result)]
+        ), patch('tools.analyze_video_visuals.LocalVisualTagger') as tagger, patch(
+            'tools.analyze_video_visuals.sample_frames', return_value=[object()]
+        ), patch.object(Path, 'exists', return_value=False), patch.object(Path, 'open') as opened:
+            opened.return_value.__enter__.return_value = output
+            tagger.return_value.tags.return_value = {'ARMOR'}
+            main()
+        report = json.loads(output.getvalue())
+        self.assertEqual(preview([video], report)['counts'], {'MATCHED': 1})
+        self.assertEqual(report['results'][0]['visualAnalysis']['tags'][0]['id'], 'ARMOR')
+        self.assertNotIn('desktopFile', report['results'][0])
+        self.assertNotIn('personGroupCandidates', report['results'][0])
+
+    def test_no_single_video_or_transitive_groups(self):
+        groups = group_faces({'a': [(1, 0)], 'b': [(1, 1)], 'c': [(0, 1)]})
+        self.assertTrue(groups['a'])
+        self.assertEqual(groups['a'], groups['b'])
+        self.assertEqual(groups['c'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()
