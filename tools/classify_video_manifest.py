@@ -20,7 +20,7 @@ if __package__:
 else:
     from video_manifest_io import MAX_JSON_BYTES, media_key, read_json, validate_rows
 
-CLASSIFIER_VERSION = "rules-v2"
+CLASSIFIER_VERSION = "rules-v3"
 
 RULES = {
     "content_form": [
@@ -47,7 +47,6 @@ RULES = {
         ("SCI_FI", ["sci-fi", "科幻", "机甲", "未来"]),
         ("TRAVEL", ["旅行", "旅游", "vlog", "景点"]),
         ("TUTORIAL", ["tutorial", "教程", "教学", "课程", "lesson"]),
-        ("PERFORMANCE", ["舞台", "演出", "演唱会", "舞蹈"]),
         ("SPORTS", ["sport", "体育", "足球", "篮球"]),
     ],
     "source": [

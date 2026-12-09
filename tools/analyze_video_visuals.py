@@ -9,11 +9,11 @@ from uuid import uuid4
 if __package__:
     from .classify_video_manifest import CLASSIFIER_VERSION, classify
     from .video_manifest_io import MAX_JSON_BYTES, read_json, validate_rows
-    from .visual_video_tags import LocalVisualTagger, TAGS, sample_frames
+    from .visual_video_tags import LocalVisualTagger, CORE_TAGS as TAGS, open_name, sample_frames
 else:
     from classify_video_manifest import CLASSIFIER_VERSION, classify
     from video_manifest_io import MAX_JSON_BYTES, read_json, validate_rows
-    from visual_video_tags import LocalVisualTagger, TAGS, sample_frames
+    from visual_video_tags import LocalVisualTagger, CORE_TAGS as TAGS, open_name, sample_frames
 
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".3gp", ".flv", ".wmv", ".mpg", ".mpeg"}
 
@@ -46,6 +46,11 @@ def plan(videos, root):
             seen_files.add(file_key)
             if result["size"] and stat.st_size != result["size"]:
                 raise ValueError("desktop copy size differs from the manifest")
+            expected = video.get('sha256')
+            if expected is not None and (not isinstance(expected, str) or len(expected) != 64 or desktop_digest(path) != expected.lower()):
+                raise ValueError('desktop copy differs from the manifest SHA-256')
+            if expected is not None:
+                result['_expectedDesktopSha256'] = expected.lower()
             work.append((path, result))
         except (ValueError, OSError, RuntimeError) as exc:
             raise ValueError(f"videos[{index}]: {exc}") from exc
@@ -58,19 +63,31 @@ def analyze(work, frames_for, tagger, face_extractor=None, grouper=None, *, requ
     observations = {}
     results = []
     for index, (path, result) in enumerate(work):
-        votes, decoded = Counter(), 0
+        expected = result.get('_expectedDesktopSha256')
+        if expected and desktop_digest(path) != expected:
+            raise ValueError('desktop copy differs from the manifest SHA-256')
+        votes, open_votes, open_names, decoded = Counter(), Counter(), {}, 0
         vectors = []
         for frame in frames_for(path):
             decoded += 1
-            votes.update(tagger.tags(frame))
+            fixed, proposed = tagger.tags(frame)
+            votes.update(fixed)
+            for name in proposed:
+                key = name.lower()
+                open_names.setdefault(key, name)
+                open_votes[key] += 1
             if face_extractor is not None:
                 vectors.extend(face_extractor.extract(frame)[:4])
-        results.append({**result, "visualAnalysis": {
+        if expected and desktop_digest(path) != expected:
+            raise ValueError('desktop copy changed during analysis')
+        results.append({**{key: value for key, value in result.items() if key != '_expectedDesktopSha256'}, "visualAnalysis": {
             "status": ("NO_FRAMES" if not decoded else
                        "LIMITED_SAMPLE" if decoded < requested_frames else "ANALYZED"),
             "sampledFrames": decoded, "requestedFrames": requested_frames,
             "tags": [{"id": tag, "displayName": TAGS[tag], "supportFrames": votes[tag],
-                      "status": "SUGGESTED" if votes[tag] >= 2 else "REVIEW"} for tag in sorted(votes)]
+                      "status": "SUGGESTED" if votes[tag] >= 2 else "REVIEW"} for tag in sorted(votes)],
+            'openTags': [{'name': open_names[key], 'supportFrames': open_votes[key]}
+                         for key in sorted(open_votes, key=lambda key: (-open_votes[key], key))[:8]],
         }})
         if face_extractor is not None:
             observations[str(index)] = vectors
@@ -104,8 +121,19 @@ def cached_analysis(value, frames):
             return None
         safe[key] = {'id': key, 'displayName': TAGS[key], 'supportFrames': count,
                      'status': 'SUGGESTED' if count >= 2 else 'REVIEW'}
+    candidates = value.get('openTags', [])
+    if not isinstance(candidates, list) or len(candidates) > 8:
+        return None
+    names = {}
+    for tag in candidates:
+        name = open_name(tag.get('name')) if isinstance(tag, dict) else None
+        count = tag.get('supportFrames') if name else None
+        if not name or name.lower() in names or type(count) is not int or not 1 <= count <= frames:
+            return None
+        names[name.lower()] = {'name': name, 'supportFrames': count}
     return {'status': 'ANALYZED', 'sampledFrames': frames, 'requestedFrames': frames,
-            'tags': [safe[key] for key in sorted(safe)]}
+            'tags': [safe[key] for key in sorted(safe)],
+            'openTags': sorted(names.values(), key=lambda tag: (-tag['supportFrames'], tag['name'].lower()))}
 
 
 def incremental(work, previous, config, analyze_pending):
@@ -123,6 +151,8 @@ def incremental(work, previous, config, analyze_pending):
     pending, rows, digests = [], [], []
     for path, base in work:
         digest = desktop_digest(path)
+        if base.get('_expectedDesktopSha256') not in (None, digest):
+            raise ValueError('desktop copy differs from the manifest SHA-256')
         digests.append(digest)
         cached = old.get((base.get('mediaKey'), base.get('path')))
         visual = cached_analysis(cached.get('visualAnalysis'), config['frames']) if cached and cached.get('desktopSha256') == digest else None
@@ -136,7 +166,9 @@ def incremental(work, previous, config, analyze_pending):
     for (path, _), row, digest in zip(work, rows, digests):
         if desktop_digest(path) != digest:
             raise ValueError('A desktop video changed during analysis; retry with a stable copy')
-        output.append({**(row if row is not None else next(fresh)), 'desktopSha256': digest})
+        result = row if row is not None else next(fresh)
+        output.append({**{key: value for key, value in result.items() if key != '_expectedDesktopSha256'},
+                       'desktopSha256': digest})
     return output
 
 
@@ -182,7 +214,7 @@ def main():
 
             config = None
             if extractor is None and isinstance(tagger.digest, str) and tagger.digest:
-                config = {'model': args.model, 'digest': tagger.digest, 'frames': args.frames, 'pipeline': 1}
+                config = {'model': args.model, 'digest': tagger.digest, 'frames': args.frames, 'pipeline': 2}
             if args.previous and config is None:
                 raise ValueError('Incremental reuse requires a local model with an installed digest')
             previous = read_json(args.previous) if args.previous else None
@@ -192,7 +224,7 @@ def main():
         except cv2.error as exc:
             raise ValueError("OpenCV could not decode or analyze a sampled frame") from exc
         report = {"schemaVersion": 1, "classifierVersion": CLASSIFIER_VERSION,
-                  "visualModel": args.model, "visualPipelineVersion": 1, "results": results}
+                  "visualModel": args.model, "visualPipelineVersion": 2, "results": results}
         if config is not None:
             report['incrementalConfig'] = config
         if extractor is not None:

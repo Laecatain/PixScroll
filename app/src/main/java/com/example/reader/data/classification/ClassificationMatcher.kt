@@ -55,7 +55,7 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
             is InventoryIndex.Match.Found -> {
                 val scope = report.personScope
                 val groups = if (scope == null) emptySet() else immutableSet(row.groupIds.map { PersonGroup(scope, it) })
-                matched[resolution.identity.mediaKey] = VideoClassification(resolution.identity, row.labels, groups)
+                matched[resolution.identity.mediaKey] = VideoClassification(resolution.identity, row.labels, groups, row.openTags)
                 ImportStatus.MATCHED
             }
             InventoryIndex.Match.Conflict -> ImportStatus.CONFLICT
@@ -66,10 +66,10 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
 }
 
 /** Re-key corrections only when there is a single proven current target and a single original owner. */
-internal fun rekeyCorrections(
-    corrections: Map<VideoIdentity, Set<ClassificationLabel>>,
+internal fun <T : Any> rekeyCorrections(
+    corrections: Map<VideoIdentity, T>,
     index: InventoryIndex,
-): Map<VideoIdentity, Set<ClassificationLabel>> {
+): Map<VideoIdentity, T> {
     val candidates = corrections.keys.mapNotNull { previous ->
         val match = index.resolve(previous.mediaKey, previous.stamp) as? InventoryIndex.Match.Found
         match?.let { previous to it.identity }

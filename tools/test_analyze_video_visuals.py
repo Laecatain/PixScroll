@@ -11,7 +11,7 @@ from tools.visual_video_tags import LocalVisualTagger, accepted_tags, frame_posi
 
 class VisualExperimentTest(unittest.TestCase):
     def test_tag_allowlist_and_sampling(self):
-        self.assertEqual(accepted_tags({'tags': ['WHITE_HAIR', 'WHITE_HAIR', '姓名示例', 1]}), {'WHITE_HAIR'})
+        self.assertEqual(accepted_tags({'tags': ['STAGE', 'ANIMATED_FRAME', 1], 'openTags': ['纸伞', '纸伞', '<姓名>']}), ({'ANIMATED_FRAME'}, ('纸伞',)))
         self.assertEqual(frame_positions(100, 3), [25, 50, 75])
         self.assertEqual(frame_positions(1, 5), [0])
 
@@ -44,10 +44,10 @@ class VisualExperimentTest(unittest.TestCase):
         cv = SimpleNamespace(imencode=lambda suffix, frame: (True, SimpleNamespace(tobytes=lambda: b'frame')))
         with patch.object(LocalVisualTagger, 'request', side_effect=[
             {'models': [{'name': 'sample:latest'}]},
-            {'message': {'content': '{"tags":["CAT_EARS","name not allowed"]}'}},
+            {'message': {'content': '{"tags":["ANIMATED_FRAME","STAGE"],"openTags":["猫耳"]}'}},
         ]) as request:
             tagger = LocalVisualTagger(cv, 'sample:latest')
-            self.assertEqual(tagger.tags(object()), {'CAT_EARS'})
+            self.assertEqual(tagger.tags(object()), ({'ANIMATED_FRAME'}, ('猫耳',)))
         path, body = request.call_args.args
         self.assertEqual(path, '/api/chat')
         self.assertEqual(body['messages'][0]['images'], ['ZnJhbWU='])
@@ -81,7 +81,7 @@ class VisualExperimentTest(unittest.TestCase):
     def test_report_contains_only_tags_and_anonymous_ids(self):
         class Tagger:
             def tags(self, frame):
-                return {'WHITE_HAIR', 'STAGE'} if frame == 'a' else {'WHITE_HAIR'}
+                return ({'ANIMATED_FRAME'} if frame == 'a' else set(), ('白发',))
 
         class Faces:
             def extract(self, frame):
@@ -97,7 +97,8 @@ class VisualExperimentTest(unittest.TestCase):
         self.assertEqual(rows[0]['visualAnalysis']['status'], 'LIMITED_SAMPLE')
         self.assertEqual(rows[0]['visualAnalysis']['sampledFrames'], 2)
         self.assertEqual({x['id']: x['status'] for x in rows[0]['visualAnalysis']['tags']},
-                         {'WHITE_HAIR': 'SUGGESTED', 'STAGE': 'REVIEW'})
+                         {'ANIMATED_FRAME': 'REVIEW'})
+        self.assertEqual(rows[0]['visualAnalysis']['openTags'], [{'name': '白发', 'supportFrames': 2}])
         self.assertNotIn('1.0', json.dumps(rows))
 
     def test_cli_report_remains_compatible_with_matching_preview(self):
@@ -119,13 +120,19 @@ class VisualExperimentTest(unittest.TestCase):
             'tools.analyze_video_visuals.sample_frames', return_value=[object()]
         ), patch.object(Path, 'exists', return_value=False), patch.object(Path, 'open') as opened:
             opened.return_value.__enter__.return_value = output
-            tagger.return_value.tags.return_value = {'ARMOR'}
+            tagger.return_value.tags.return_value = ({'ANIMATED_FRAME'}, ('盔甲',))
             main()
         report = json.loads(output.getvalue())
         self.assertEqual(preview([video], report)['counts'], {'MATCHED': 1})
-        self.assertEqual(report['results'][0]['visualAnalysis']['tags'][0]['id'], 'ARMOR')
+        self.assertEqual(report['results'][0]['visualAnalysis']['tags'][0]['id'], 'ANIMATED_FRAME')
         self.assertNotIn('desktopFile', report['results'][0])
         self.assertNotIn('personGroupCandidates', report['results'][0])
+
+    def test_bound_sha_rejects_replaced_copy_before_decoding(self):
+        with patch('tools.analyze_video_visuals.desktop_digest', return_value='b' * 64):
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                analyze([('copy.mp4', {'_expectedDesktopSha256': 'a' * 64})],
+                        lambda _: self.fail('must not decode replaced copy'), None)
 
     def test_no_single_video_or_transitive_groups(self):
         groups = group_faces({'a': [(1, 0)], 'b': [(1, 1)], 'c': [(0, 1)]})

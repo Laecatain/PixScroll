@@ -30,7 +30,7 @@ python -B -m tools.test_preview_video_classification_import
 
 准备桌面 Python（安装 `opencv-python-headless`）、已安装的本地 Ollama 视觉模型，以及你主动选取的一小批本地视频。按 [Ollama 的本地模式说明](https://docs.ollama.com/faq.md#how-do-i-disable-ollama-cloud-features) 关闭云功能并重启服务，再运行。脚本只连接 `127.0.0.1`，拒绝云模型及本地列表中标记为远程的模型，不下载模型。请使用自己控制的本地服务和可信媒体文件，并关闭 Ollama 的请求正文调试日志（例如取消 `OLLAMA_DEBUG_LOG_REQUESTS`）；脚本无法强制本地服务不记录请求或不转发。
 
-复制 [视觉清单样例](sample_visual_manifest.json) 并调整 `desktopFile`（所选目录内的相对路径）。`path`、`name`、`mediaKey`、`size`、`dateModified` 仍是手机原始记录；仅做桌面浏览时可省略匹配元数据，缺少匹配字段的报告不能通过导入预检。脚本不遍历整个媒体库，单批最多 50 条。请确保 `desktopFile` 指向手机视频的正确副本：脚本只比较文件大小，不验证内容哈希；误选同大小的文件仍可能附上错误标签，导入预检也无法发现。
+复制 [视觉清单样例](sample_visual_manifest.json) 并调整 `desktopFile`（所选目录内的相对路径）。`path`、`name`、`mediaKey`、`size`、`dateModified` 仍是手机原始记录；仅做桌面浏览时可省略匹配元数据，缺少匹配字段的报告不能通过导入预检。脚本不遍历整个媒体库，单批最多 50 条。请确保 `desktopFile` 指向手机视频的正确副本：未提供可信 SHA-256 时只核对文件大小，误选同大小的文件仍可能附上错误标签，导入预检也无法发现。提供摘要时桌面分析会重新核对，仍应使用分析期间不变的副本。
 
 ```powershell
 python -B -m tools.analyze_video_visuals manifest.json D:\Videos visual-result.json --model 本机模型完整名称
@@ -38,7 +38,7 @@ python -B -m tools.analyze_video_visuals manifest.json D:\Videos visual-result.j
 
 要开启匿名人物分组，在同一命令末尾加 `--face-detector D:\Models\yunet.onnx --face-recognizer D:\Models\sface.onnx`，使用自行准备的 [YuNet、SFace 模型](https://docs.opencv.org/4.x/d0/dd4/tutorial_dnn_face.html)。不加参数就不会提取人脸特征。建议只在你有权处理、确实想比较的真人视频上开启。模型可能误检画中的脸，也可能漏掉侧脸、遮挡或没抽到的人；结果是候选，不是身份认定。
 
-- 默认从每个视频取最多 3 帧（可选 1–5），输出规则标签及 `visualAnalysis.tags`。只允许预设的画面词，如白发、猫耳、舞台、机甲，不保存模型自由文本；两帧命中为 `SUGGESTED`，单帧为 `REVIEW`，不是概率。没有可解码帧时标记 `NO_FRAMES`，少于请求帧数时标记 `LIMITED_SAMPLE`；模型请求失败会中止，避免把失败误报成无标签。人物分组每帧最多提取四张较大的合格人脸。
+- 默认从每个视频取最多 3 帧（可选 1–5），输出规则标签及 `visualAnalysis.tags`。固定画面标签只保留动画画面、游戏界面及插画等核心类型；造型、动作和场景用短语候选 `visualAnalysis.openTags` 输出，手机上需手动接受才成为筛选标签。旧报告中的固定描述标签仍可读取；两帧命中为 `SUGGESTED`，单帧为 `REVIEW`，不是概率。没有可解码帧时标记 `NO_FRAMES`，少于请求帧数时标记 `LIMITED_SAMPLE`；模型请求失败会中止，避免把失败误报成无标签。人物分组每帧最多提取四张较大的合格人脸。
 - 人物比对只在内存进行，只报告出现在两个或更多视频中的疑似分组。不会猜姓名或角色名；不保存分析帧或向量。`personGroupCandidates` 里的编号只在同一份报告的 `personGrouping.scope` 内有效；重新跑或跨批不能合并同号分组。报告仍含原始媒体元数据和人物关联，不宜共享。
 - 桌面命令只生成本地 JSON，不会直接写入 Android；手机端需手动预检和确认。桌面预检只验证媒体匹配，不判定视觉标签或人物关联是否正确。
 
@@ -57,9 +57,20 @@ python -B -m tools.test_desktop_video_library
 
 `--previous` 只复用本机可信报告中完整的画面分析：视频内容 SHA-256、模型摘要、抽帧配置与流程版本需一致。仍需读取视频字节，节省的是推理，不是文件读取；请使用稳定副本。人物分组不能与增量复用同跑，不自动跨批合并。
 
+## 批量关联手机清单与桌面副本
+
+```powershell
+python -B -m tools.associate_video_copies pixscroll-videos.json D:\Videos --batch 1
+python -B -m tools.associate_video_copies pixscroll-videos.json D:\Videos --batch 1 --accept '0=clip.mp4' --output linked.json
+```
+
+预览只列候选，不修改输入。`--accept` 可重复，左边是预览里从 0 开始的原清单行号。普通手机清单没有内容摘要，同名同大小也需要明确确认；如果清单已有可信 SHA-256，唯一内容匹配才自动关联。重复认领同一副本标为冲突。将 `linked.json` 用作桌面分析输入；只扫描指定目录的直接视频文件，不做 USB 自动同步。
+
 ## Android 手动导入
 
-打开图库顶部的「视频标签」，导出清单。只包含可核对文件信息的可见、已索引视频，不含视频内容；系统文件选择器可选本地位置，请避免云同步目录。把需分析的条目分批（每批最多 50 条），给每条记录手动填写 `desktopFile`，保留手机元数据不动。对电脑分析结果使用「预检结果」，核对匹配/冲突数后确认保存。可按文件名、多个标签和一个匿名人物组筛选，也可排除或恢复某个视频的标签。仅更新画面/规则标签的导入不会清除同一已验证视频的旧人物组；同一人物报告原样导入可重复，不同文件不会因组号相同而合并。分类与纠正记录保存在应用私有、排除系统备份的位置；可手动清除标签、人物关联与纠正记录，不影响视频。
+打开图库顶部的「视频标签」，导出清单。只包含可核对文件信息的可见、已索引视频，不含视频内容；系统文件选择器可选本地位置，请避免云同步目录。把需分析的条目分批（每批最多 50 条），用下方命令批量预览及确认桌面副本（也可手动填写 `desktopFile`），保留手机元数据不动。对电脑分析结果使用「预检结果」，核对匹配/冲突数后确认保存。可按文件名、多个标签和一个匿名人物组筛选，也可排除或恢复某个视频的标签。仅更新画面/规则标签的导入不会清除同一已验证视频的旧人物组；同一人物报告原样导入可重复，不同文件不会因组号相同而合并。分类与纠正记录保存在应用私有、排除系统备份的位置；可手动清除标签、人物关联与纠正记录，不影响视频。
+
+在「纠正标签」里可逐视频接受、拒绝或改名开放候选；改成相同名称可合并该视频的标签，已接受标签才能在手机上参与筛选。选中人物组后，打开「人物组纠错」可移出单条视频、拆分所选视频或手动与另一组建立本机新组。纠错仅修改视频与组的关联，不修改人脸或媒体；重新导入不会自动撤销已保存的纠错。
 
 ## 桌面导入预检（只读）
 

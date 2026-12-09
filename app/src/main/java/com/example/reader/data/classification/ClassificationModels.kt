@@ -26,25 +26,54 @@ enum class ClassificationLabel(val displayName: String) {
     }
 }
 
-/** A report-local candidate, not a known person's identity. The pair is the identifier. */
+/** An anonymous group, either report-scoped or created explicitly on this device. */
 data class PersonGroup internal constructor(val reportId: UUID, val localId: String) {
-    val displayName: String get() = "匿名人物组 ${localId.removePrefix("face-group-")}"
+    val displayName: String get() = if (localId == LOCAL_GROUP) "本地人物组 ${reportId.toString().take(8)}"
+        else "匿名人物组 ${localId.removePrefix("face-group-")}"
+
+    internal companion object {
+        // Deliberately outside the report group-ID grammar.
+        const val LOCAL_GROUP = "local-group"
+        fun local() = PersonGroup(UUID.randomUUID(), LOCAL_GROUP)
+    }
 }
 
 data class VideoClassification internal constructor(
     internal val identity: VideoIdentity,
     val labels: Set<ClassificationLabel>,
     val personGroups: Set<PersonGroup>,
+    internal val openTags: Set<OpenTag> = emptySet(),
 )
 
 class ClassificationState internal constructor(
     classifications: Map<String, VideoClassification> = emptyMap(),
     corrections: Map<VideoIdentity, Set<ClassificationLabel>> = emptyMap(),
+    personCorrections: Map<VideoIdentity, Set<PersonGroup>> = emptyMap(),
+    openLabelDecisions: Map<VideoIdentity, Set<OpenLabelDecision>> = emptyMap(),
 ) {
     /** Indexed by current URI. Use [classificationFor] for fingerprint-checked display. */
     val classifications: Map<String, VideoClassification> = Collections.unmodifiableMap(LinkedHashMap(classifications))
     internal val corrections: Map<VideoIdentity, Set<ClassificationLabel>> =
         Collections.unmodifiableMap(LinkedHashMap(corrections))
+    internal val personCorrections = Collections.unmodifiableMap(LinkedHashMap(personCorrections))
+    internal val openLabelDecisions = Collections.unmodifiableMap(LinkedHashMap(openLabelDecisions))
+
+    fun openLabelsFor(item: MediaItem): Set<String> =
+        item.videoIdentity()?.let(::openLabelsFor).orEmpty()
+
+    /** Suggestions are visible only to explicit review surfaces. */
+    fun pendingOpenLabelsFor(item: MediaItem): Set<String> =
+        item.videoIdentity()?.let(::pendingOpenLabelsFor).orEmpty()
+
+    internal fun openLabelsFor(identity: VideoIdentity): Set<String> = immutableSet(
+        openLabelDecisions[identity].orEmpty().mapNotNull { it.acceptedName }.distinctBy(::openLabelKey),
+    )
+
+    internal fun pendingOpenLabelsFor(identity: VideoIdentity): Set<String> {
+        val decisions = openLabelDecisions[identity].orEmpty().mapTo(hashSetOf()) { openLabelKey(it.candidate) }
+        val proposals = classifications[identity.mediaKey]?.takeIf { it.identity == identity }?.openTags.orEmpty()
+        return immutableSet(proposals.map { it.name }.filterNot { openLabelKey(it) in decisions })
+    }
 
     fun classificationFor(item: MediaItem): VideoClassification? =
         item.videoIdentity()?.let(::classificationFor)
@@ -57,8 +86,19 @@ class ClassificationState internal constructor(
     internal fun classificationFor(identity: VideoIdentity): VideoClassification? {
         val result = classifications[identity.mediaKey]?.takeIf { it.identity == identity } ?: return null
         val excluded = corrections[identity].orEmpty()
-        return if (excluded.isEmpty()) result else result.copy(labels = immutableSet(result.labels - excluded))
+        val groups = personCorrections[identity]
+        return if (excluded.isEmpty() && groups == null) result else result.copy(
+            labels = if (excluded.isEmpty()) result.labels else immutableSet(result.labels - excluded),
+            personGroups = groups ?: result.personGroups,
+        )
     }
+
+    internal fun updated(
+        classifications: Map<String, VideoClassification> = this.classifications,
+        corrections: Map<VideoIdentity, Set<ClassificationLabel>> = this.corrections,
+        personCorrections: Map<VideoIdentity, Set<PersonGroup>> = this.personCorrections,
+        openLabelDecisions: Map<VideoIdentity, Set<OpenLabelDecision>> = this.openLabelDecisions,
+    ) = ClassificationState(classifications, corrections, personCorrections, openLabelDecisions)
 }
 
 class ClassificationImportPreview internal constructor(
@@ -101,5 +141,6 @@ internal data class ReportRow(
     val stamp: VideoStamp,
     val labels: Set<ClassificationLabel>,
     val groupIds: Set<String>,
+    val openTags: Set<OpenTag> = emptySet(),
 )
 internal data class ClassificationReport(val personScope: UUID?, val rows: List<ReportRow>)

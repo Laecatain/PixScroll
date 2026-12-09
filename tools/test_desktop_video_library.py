@@ -41,7 +41,7 @@ class DesktopLibraryTest(unittest.TestCase):
         def fake_analyzer(work):
             calls.append(len(work))
             return [dict(row, visualAnalysis={'status': 'ANALYZED', 'sampledFrames': 3,
-                        'requestedFrames': 3, 'tags': []}) for _, row in work]
+                        'requestedFrames': 3, 'tags': [], 'openTags': []}) for _, row in work]
 
         def work(data):
             return [(SimpleNamespace(open=lambda _: BytesIO(data)), base)]

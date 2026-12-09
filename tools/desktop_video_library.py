@@ -31,6 +31,10 @@ def report_html(report):
         labels = {str(tag['id']): str(tag['id']) for tag in (row.get('labels') or []) if tag.get('id')}
         for tag in visual.get('tags', []):
             labels[str(tag['id'])] = str(tag.get('displayName') or tag['id'])
+        for tag in visual.get('openTags', []):
+            if isinstance(tag, dict) and isinstance(tag.get('name'), str):
+                name = tag['name']
+                labels['open:' + name.lower()] = name + '（候选）'
         if scope:
             labels.update({f'person:{scope}:{group}': str(group) for group in row.get('personGroupCandidates', [])})
         choices.update(labels.items())

@@ -58,6 +58,7 @@ private fun ClassificationJson.reportRow(): ReportRow {
     val identity = IdentityFields()
     var labels: Set<ClassificationLabel>? = null
     var visualLabels = emptySet<ClassificationLabel>()
+    var openTags = emptySet<OpenTag>()
     var groupIds = emptySet<String>()
     obj { field ->
         when {
@@ -65,7 +66,11 @@ private fun ClassificationJson.reportRow(): ReportRow {
             field == "labels" -> labels = labelObjects()
             field == "primaryLabel" -> ClassificationLabel.fromId(string(64))
             field == "visualAnalysis" -> obj { member ->
-                if (member == "tags") visualLabels = labelObjects() else skip()
+                when (member) {
+                    "tags" -> visualLabels = labelObjects()
+                    "openTags" -> openTags = readOpenTags()
+                    else -> skip()
+                }
             }
             field == "personGroupCandidates" -> groupIds = uniqueArray(64) { groupId(string(32)) }
             else -> skip()
@@ -73,7 +78,31 @@ private fun ClassificationJson.reportRow(): ReportRow {
     }
     return ReportRow(identity.key(), identity.stamp(), immutableSet(
         (labels ?: invalidClassification("Missing classification labels")) + visualLabels,
-    ), groupIds)
+    ), groupIds, openTags)
+}
+
+internal fun ClassificationJson.readOpenTags(): Set<OpenTag> {
+    val tags = linkedMapOf<String, OpenTag>()
+    array(MAX_OPEN_TAGS) {
+        var name: String? = null
+        var support: Long? = null
+        obj { field ->
+            when (field) {
+                "name" -> name = string(MAX_RAW_OPEN_LABEL_LENGTH)
+                "supportFrames" -> support = long()
+                else -> skip()
+            }
+        }
+        val normalized = normalizeOpenLabel(name ?: invalidClassification("Missing open tag name"))
+        val frames = support ?: invalidClassification("Missing open tag support")
+        requireJson(frames in 1..MAX_OPEN_TAG_SUPPORT.toLong())
+        // Untrusted names with unsupported characters are not exposed for review.
+        if (normalized != null) {
+            val key = openLabelKey(normalized)
+            if ((tags[key]?.supportFrames ?: 0) < frames) tags[key] = OpenTag(normalized, frames.toInt())
+        }
+    }
+    return immutableSet(tags.values)
 }
 
 private fun ClassificationJson.labelObjects(): Set<ClassificationLabel> = uniqueArray(ClassificationLabel.entries.size) {

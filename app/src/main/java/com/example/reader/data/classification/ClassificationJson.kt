@@ -12,6 +12,7 @@ import java.io.Writer
 internal const val MAX_ROWS = 50_000
 private const val MAX_BYTES = 32 * 1024 * 1024
 private const val MAX_STRING = 16_384
+internal const val MAX_JSON_OBJECTS = 500_000
 
 private class LimitedInput(input: InputStream) : FilterInputStream(input) {
     private var remaining = MAX_BYTES
@@ -44,7 +45,7 @@ internal class ClassificationJson(input: InputStream) {
     fun finish() { whitespace(); requireJson(ch == -1) }
 
     fun obj(member: (String) -> Unit) {
-        if (++objectCount > 500_000) invalidClassification("Too many JSON objects")
+        if (++objectCount > MAX_JSON_OBJECTS) invalidClassification("Too many JSON objects")
         val seen = hashSetOf<String>()
         container('{', '}') {
             val key = string()
