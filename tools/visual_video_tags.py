@@ -74,9 +74,11 @@ class LocalVisualTagger:
         models = data.get("models")
         if not isinstance(models, list):
             raise ValueError("invalid installed model list from local Ollama")
-        if not any(entry.get("name") == model and not entry.get("remote_model") and not entry.get("remote_host")
-                   for entry in models if isinstance(entry, dict)):
+        selected = next((entry for entry in models if isinstance(entry, dict) and entry.get("name") == model
+                         and not entry.get("remote_model") and not entry.get("remote_host")), None)
+        if selected is None:
             raise ValueError("model not listed as local; use its exact installed name including tag")
+        self.digest = selected.get("digest")
 
     def request(self, path, data=None):
         import json

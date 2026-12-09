@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import json
+from hashlib import file_digest
 from pathlib import Path
 from uuid import uuid4
 
@@ -80,6 +81,65 @@ def analyze(work, frames_for, tagger, face_extractor=None, grouper=None, *, requ
     return results
 
 
+def desktop_digest(path):
+    with path.open('rb') as stream:
+        return file_digest(stream, 'sha256').hexdigest()
+
+
+def cached_analysis(value, frames):
+    if not isinstance(value, dict) or value.get('status') != 'ANALYZED':
+        return None
+    for field in ('sampledFrames', 'requestedFrames'):
+        if type(value.get(field)) is not int or value[field] != frames:
+            return None
+    tags = value.get('tags')
+    if not isinstance(tags, list) or len(tags) > len(TAGS):
+        return None
+    safe = {}
+    for tag in tags:
+        if not isinstance(tag, dict) or not isinstance(tag.get('id'), str):
+            return None
+        key, count = tag['id'], tag.get('supportFrames')
+        if key not in TAGS or key in safe or type(count) is not int or not 1 <= count <= frames:
+            return None
+        safe[key] = {'id': key, 'displayName': TAGS[key], 'supportFrames': count,
+                     'status': 'SUGGESTED' if count >= 2 else 'REVIEW'}
+    return {'status': 'ANALYZED', 'sampledFrames': frames, 'requestedFrames': frames,
+            'tags': [safe[key] for key in sorted(safe)]}
+
+
+def incremental(work, previous, config, analyze_pending):
+    old = {}
+    if previous is not None and previous.get('incrementalConfig') == config:
+        previous_rows = previous.get('results')
+        validate_rows(previous_rows, 'previous results', limit=50)
+        for row in previous_rows:
+            if not isinstance(row, dict):
+                raise ValueError('Expected an object in previous results')
+            key = (row.get('mediaKey'), row.get('path'))
+            if any(value is not None and not isinstance(value, str) for value in key):
+                raise ValueError('Invalid identity in previous results')
+            old[key] = row if key not in old else None
+    pending, rows, digests = [], [], []
+    for path, base in work:
+        digest = desktop_digest(path)
+        digests.append(digest)
+        cached = old.get((base.get('mediaKey'), base.get('path')))
+        visual = cached_analysis(cached.get('visualAnalysis'), config['frames']) if cached and cached.get('desktopSha256') == digest else None
+        if visual is not None:
+            rows.append({**base, 'visualAnalysis': visual})
+        else:
+            pending.append((path, base))
+            rows.append(None)
+    fresh = iter(analyze_pending(pending))
+    output = []
+    for (path, _), row, digest in zip(work, rows, digests):
+        if desktop_digest(path) != digest:
+            raise ValueError('A desktop video changed during analysis; retry with a stable copy')
+        output.append({**(row if row is not None else next(fresh)), 'desktopSha256': digest})
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
@@ -90,7 +150,10 @@ def main():
     parser.add_argument("--port", type=int, default=11434)
     parser.add_argument("--face-detector", type=Path, help="Opt in with a local YuNet ONNX file")
     parser.add_argument("--face-recognizer", type=Path, help="Opt in with a local SFace ONNX file")
+    parser.add_argument("--previous", type=Path, help="Reuse completed visual tags from a trusted previous report")
     args = parser.parse_args()
+    if args.previous and (args.face_detector or args.face_recognizer):
+        parser.error("incremental reuse does not support person grouping; run a distinct report for grouping")
     if bool(args.face_detector) != bool(args.face_recognizer):
         parser.error("supply both face model files or neither")
     if not 1 <= args.port <= 65535:
@@ -113,12 +176,25 @@ def main():
                 from visual_face_groups import FaceExtractor, group_faces
             extractor, grouper = FaceExtractor(args.face_detector, args.face_recognizer), group_faces
         try:
-            results = analyze(work, lambda path: sample_frames(cv2, path, args.frames), tagger, extractor, grouper,
-                              requested_frames=args.frames)
+            def run_pending(items):
+                return analyze(items, lambda path: sample_frames(cv2, path, args.frames), tagger, extractor, grouper,
+                               requested_frames=args.frames)
+
+            config = None
+            if extractor is None and isinstance(tagger.digest, str) and tagger.digest:
+                config = {'model': args.model, 'digest': tagger.digest, 'frames': args.frames, 'pipeline': 1}
+            if args.previous and config is None:
+                raise ValueError('Incremental reuse requires a local model with an installed digest')
+            previous = read_json(args.previous) if args.previous else None
+            if args.previous and (not isinstance(previous, dict) or previous.get('schemaVersion') != 1):
+                raise ValueError('Expected a schema v1 previous report')
+            results = incremental(work, previous, config, run_pending) if config is not None else run_pending(work)
         except cv2.error as exc:
             raise ValueError("OpenCV could not decode or analyze a sampled frame") from exc
         report = {"schemaVersion": 1, "classifierVersion": CLASSIFIER_VERSION,
                   "visualModel": args.model, "visualPipelineVersion": 1, "results": results}
+        if config is not None:
+            report['incrementalConfig'] = config
         if extractor is not None:
             report["personGrouping"] = {"scope": uuid4().hex, "status": "REVIEW", "method": "yunet-sface-v1"}
         encoded = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

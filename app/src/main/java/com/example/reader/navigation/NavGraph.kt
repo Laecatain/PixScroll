@@ -1,4 +1,4 @@
-﻿package com.example.reader.navigation
+package com.example.reader.navigation
 
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -28,6 +28,7 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
+import com.example.reader.ui.classification.VideoClassificationScreen
 import com.example.reader.ui.folderlist.FolderListScreen
 import com.example.reader.ui.folderlist.FolderListViewModel
 import com.example.reader.ui.mediagrid.MediaGridScreen
@@ -59,6 +60,7 @@ object Routes {
     const val SETTINGS = "settings"
     const val SEARCH = "search"
     const val ABOUT = "about"
+    const val VIDEO_CLASSIFICATION = "video_classification"
 
     fun mediaGrid(parentId: Long, mediaType: Int = 0) = "media_grid/$parentId?type=$mediaType"
     fun reader(parentId: Long, initialIndex: Int = 0, mediaType: Int = 0, targetUri: String? = null) =
@@ -76,6 +78,7 @@ private fun NavHostController.safePopBackStack() {
 @Composable
 fun NavGraph(navController: NavHostController) {
     val context = LocalContext.current
+    val app = context.applicationContext as ReaderApp
     val folderListViewModel: FolderListViewModel = viewModel(
         factory = FolderListViewModel.Factory(context.applicationContext as ReaderApp)
     )
@@ -103,7 +106,8 @@ fun NavGraph(navController: NavHostController) {
                 },
                 onSearch = {
                     navController.navigate(Routes.SEARCH)
-                }
+                },
+                onVideoClassification = { navController.navigate(Routes.VIDEO_CLASSIFICATION) }
             )
         }
 
@@ -209,6 +213,13 @@ fun NavGraph(navController: NavHostController) {
                 },
                 onBack = { navController.safePopBackStack() }
             )
+        }
+
+        composable(Routes.VIDEO_CLASSIFICATION) {
+            val localScope = rememberCoroutineScope()
+            VideoClassificationScreen(app.classificationRepository, app.mediaRepository,
+                onBack = { navController.safePopBackStack() },
+                onPlay = { uri -> launchOpenVideo(localScope, context, videoPlayerPreference, autoRouteHighRes, uri, null, navController) })
         }
 
         composable(Routes.ABOUT) {

@@ -1,0 +1,145 @@
+package com.example.reader.data.classification
+
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.UUID
+
+private val groupIdPattern = Regex("face-group-[0-9]{4,8}")
+private val uuidPattern = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+private val compactUuidPattern = Regex("[0-9a-fA-F]{32}")
+
+internal fun groupId(value: String): String = value.takeIf(groupIdPattern::matches)
+    ?: invalidClassification("Invalid anonymous person group ID")
+
+internal fun reportUuid(value: String): UUID {
+    val canonical = when {
+        uuidPattern.matches(value) -> value
+        compactUuidPattern.matches(value) -> listOf(0..7, 8..11, 12..15, 16..19, 20..31)
+            .joinToString("-") { value.substring(it) }
+        else -> invalidClassification("Invalid person grouping report UUID")
+    }
+    return UUID.fromString(canonical)
+}
+
+internal fun readReport(input: InputStream): ClassificationReport {
+    val json = ClassificationJson(input)
+    var version: Long? = null
+    var personScope: UUID? = null
+    var reportId: UUID? = null
+    var results: List<ReportRow>? = null
+    json.obj { field ->
+        when (field) {
+            "schemaVersion" -> version = json.long()
+            "results" -> results = buildList { json.array(MAX_ROWS) { add(json.reportRow()) } }
+            "personGrouping" -> {
+                json.obj { member ->
+                    if (member == "scope") personScope = reportUuid(json.string(36)) else json.skip()
+                }
+                if (personScope == null) invalidClassification("Missing person grouping report UUID")
+            }
+            "reportId" -> reportId = reportUuid(json.string(36))
+            else -> json.skip()
+        }
+    }
+    json.finish()
+    if (version != 1L) invalidClassification("Unsupported classification schema version")
+    val rows = results ?: invalidClassification("Missing classification results")
+    if (personScope != null && reportId != null && personScope != reportId) {
+        invalidClassification("Conflicting report UUIDs")
+    }
+    val scope = personScope ?: reportId
+    if (scope == null && rows.any { it.groupIds.isNotEmpty() }) {
+        invalidClassification("Person groups require a report UUID")
+    }
+    return ClassificationReport(scope, rows)
+}
+
+private fun ClassificationJson.reportRow(): ReportRow {
+    val identity = IdentityFields()
+    var labels: Set<ClassificationLabel>? = null
+    var visualLabels = emptySet<ClassificationLabel>()
+    var groupIds = emptySet<String>()
+    obj { field ->
+        when {
+            identity.read(this, field) -> Unit
+            field == "labels" -> labels = labelObjects()
+            field == "primaryLabel" -> ClassificationLabel.fromId(string(64))
+            field == "visualAnalysis" -> obj { member ->
+                if (member == "tags") visualLabels = labelObjects() else skip()
+            }
+            field == "personGroupCandidates" -> groupIds = uniqueArray(64) { groupId(string(32)) }
+            else -> skip()
+        }
+    }
+    return ReportRow(identity.key(), identity.stamp(), immutableSet(
+        (labels ?: invalidClassification("Missing classification labels")) + visualLabels,
+    ), groupIds)
+}
+
+private fun ClassificationJson.labelObjects(): Set<ClassificationLabel> = uniqueArray(ClassificationLabel.entries.size) {
+    var label: ClassificationLabel? = null
+    obj { field -> if (field == "id") label = ClassificationLabel.fromId(string(64)) else skip() }
+    label ?: invalidClassification("Missing label ID")
+}
+
+internal fun <T> ClassificationJson.uniqueArray(limit: Int, read: () -> T): Set<T> {
+    val values = linkedSetOf<T>()
+    array(limit) { if (!values.add(read())) invalidClassification("Duplicate classification array entry") }
+    return immutableSet(values)
+}
+
+internal class IdentityFields {
+    private var mediaKey: String? = null
+    private var uri: String? = null
+    private var name: String? = null
+    private var path: String? = null
+    private var folderPath: String? = null
+    private var size: Long? = null
+    private var dateModified: Long? = null
+
+    fun read(json: ClassificationJson, field: String): Boolean {
+        when (field) {
+            "mediaKey" -> mediaKey = json.optionalString().also(::checkKey)
+            "uri" -> uri = json.optionalString().also(::checkKey)
+            "name" -> name = json.string(1024)
+            "path" -> path = json.string(8192)
+            "folderPath" -> folderPath = json.string(8192)
+            "size" -> size = json.long().also { requireJson(it >= 0) }
+            "dateModified" -> dateModified = json.long().also { requireJson(it >= 0) }
+            else -> return false
+        }
+        return true
+    }
+
+    private fun checkKey(value: String?) {
+        if (value != null) requireJson(value.isNotBlank() && value.length <= 8192 && '\u0000' !in value)
+    }
+
+    fun key(): String? {
+        if (mediaKey != null && uri != null && mediaKey != uri) invalidClassification("Conflicting media keys")
+        return mediaKey ?: uri
+    }
+
+    fun stamp(): VideoStamp {
+        if (path != null && folderPath != null && path != folderPath) invalidClassification("Conflicting media paths")
+        return VideoStamp(name ?: "", path ?: folderPath ?: "", size ?: 0, dateModified ?: 0)
+    }
+
+    fun verifiedIdentity(): VideoIdentity {
+        val stamp = stamp()
+        val key = key()
+        if (key == null || !stamp.isVerifiable()) invalidClassification("Unverified saved media identity")
+        return VideoIdentity(key, stamp)
+    }
+}
+
+internal fun writeInventory(output: OutputStream, inventory: List<InventoryRow>): Int {
+    val usable = inventory.mapNotNull { it.identity() }
+    if (usable.size > MAX_ROWS) invalidClassification("Inventory exceeds 50,000 videos")
+    val writer = jsonWriter(output)
+    writer.write("{\"schemaVersion\":1,\"videos\":")
+    writer.jsonArray(usable) { identity -> write('{'.code); jsonIdentity(identity); write('}'.code) }
+    writer.write("}\n")
+    writer.flush()
+    return usable.size
+}

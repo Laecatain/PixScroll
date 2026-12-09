@@ -46,6 +46,7 @@ fun FolderListScreen(
     onFolderClick: (MediaFolder, Int) -> Unit,
     onSettings: () -> Unit,
     onSearch: () -> Unit,
+    onVideoClassification: () -> Unit = {},
     viewModel: FolderListViewModel = viewModel(
         factory = FolderListViewModel.Factory(LocalContext.current.applicationContext as Application)
     )
@@ -74,6 +75,7 @@ fun FolderListScreen(
                             Icon(Icons.Filled.Refresh, contentDescription = "按最新文件时间刷新排序")
                         }
                     }
+                    TextButton(onClick = onVideoClassification) { Text("视频标签") }
                     IconButton(onClick = onSearch) {
                         Icon(Icons.Filled.Search, contentDescription = "搜索")
                     }

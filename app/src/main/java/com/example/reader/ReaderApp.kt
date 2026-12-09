@@ -6,6 +6,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.example.reader.data.classification.ClassificationRepository
 import com.example.reader.data.repository.AndroidMediaRepository
 import com.example.reader.data.repository.MediaRepository
 import com.example.reader.ui.theme.ThemeState
@@ -28,6 +29,8 @@ class ReaderApp : Application(), ImageLoaderFactory {
     val mediaRepository: MediaRepository by lazy {
         AndroidMediaRepository(this, contentResolver, cacheDir)
     }
+
+    val classificationRepository by lazy { ClassificationRepository(this) }
 
     override fun onCreate() {
         super.onCreate()

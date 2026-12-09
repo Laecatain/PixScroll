@@ -40,11 +40,28 @@ python -B -m tools.analyze_video_visuals manifest.json D:\Videos visual-result.j
 
 - 默认从每个视频取最多 3 帧（可选 1–5），输出规则标签及 `visualAnalysis.tags`。只允许预设的画面词，如白发、猫耳、舞台、机甲，不保存模型自由文本；两帧命中为 `SUGGESTED`，单帧为 `REVIEW`，不是概率。没有可解码帧时标记 `NO_FRAMES`，少于请求帧数时标记 `LIMITED_SAMPLE`；模型请求失败会中止，避免把失败误报成无标签。人物分组每帧最多提取四张较大的合格人脸。
 - 人物比对只在内存进行，只报告出现在两个或更多视频中的疑似分组。不会猜姓名或角色名；不保存分析帧或向量。`personGroupCandidates` 里的编号只在同一份报告的 `personGrouping.scope` 内有效；重新跑或跨批不能合并同号分组。报告仍含原始媒体元数据和人物关联，不宜共享。
-- 目前只生成本地 JSON，不会写入 Android。已有预检可验证原媒体能否匹配，不会校验视觉标签或人物关联。
+- 桌面命令只生成本地 JSON，不会直接写入 Android；手机端需手动预检和确认。桌面预检只验证媒体匹配，不判定视觉标签或人物关联是否正确。
 
 运行不需模型的回归测试：`python -B -m tools.test_analyze_video_visuals`。
 
-## 导入预检（只读，尚未接入 Android）
+## 桌面清单、报告与增量
+
+```powershell
+python -B -m tools.desktop_video_library inventory D:\Videos desktop-batch-1.json --batch 1
+python -B -m tools.desktop_video_library report visual-result.json visual-report.html
+python -B -m tools.analyze_video_visuals manifest.json D:\Videos next-result.json --model 本机模型完整名称 --previous visual-result.json
+python -B -m tools.test_desktop_video_library
+```
+
+目录清单只扫描所选目录的直接视频文件，按名称排序，每批最多 50 条。它没有手机原路径，**只能用于桌面试验**。HTML 报告可在本地按文件名、标签和人物组组合筛选，不请求网络资源。
+
+`--previous` 只复用本机可信报告中完整的画面分析：视频内容 SHA-256、模型摘要、抽帧配置与流程版本需一致。仍需读取视频字节，节省的是推理，不是文件读取；请使用稳定副本。人物分组不能与增量复用同跑，不自动跨批合并。
+
+## Android 手动导入
+
+打开图库顶部的「视频标签」，导出清单。只包含可核对文件信息的可见、已索引视频，不含视频内容；系统文件选择器可选本地位置，请避免云同步目录。把需分析的条目分批（每批最多 50 条），给每条记录手动填写 `desktopFile`，保留手机元数据不动。对电脑分析结果使用「预检结果」，核对匹配/冲突数后确认保存。可按文件名、多个标签和一个匿名人物组筛选，也可排除或恢复某个视频的标签。仅更新画面/规则标签的导入不会清除同一已验证视频的旧人物组；同一人物报告原样导入可重复，不同文件不会因组号相同而合并。分类与纠正记录保存在应用私有、排除系统备份的位置；可手动清除标签、人物关联与纠正记录，不影响视频。
+
+## 桌面导入预检（只读）
 
 使用最新清单和桌面结果做匹配预检。`path`（或 PixScroll 的 `folderPath`）须为以 `/` 开头的 Android 完整文件路径，末段须与 `name` 完全一致，不接受目录、点路径段或互相矛盾的路径字段。`size` 是字节数，`dateModified` 两边使用同一时间口径和单位；匹配需要两者均为正整数。`mediaKey` 和 `uri` 是同一标识的别名，若同时提供须一致。唯一媒体键命中后仍校验路径、大小和时间；媒体键未命中时，仅接受三项同时匹配且候选唯一的结果。不会仅凭文件名匹配。报告会区分未找到、歧义、记录过期或无法验证，以及多条结果指向同一媒体。重命名或移动不尝试自动恢复；相同路径、大小、时间的文件替换也无法可靠识别。本地预检通过不代表已经写入手机。
 

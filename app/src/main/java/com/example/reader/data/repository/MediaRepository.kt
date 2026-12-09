@@ -65,6 +65,9 @@ interface MediaRepository {
         mediaType: Int? = null
     ): Flow<List<MediaItem>>
 
+    /** Fresh system-indexed inventory for explicit classification operations; no rescans. */
+    suspend fun classificationInventory(): List<MediaItem> = emptyList()
+
     fun searchMedia(query: String): Flow<List<MediaItem>>
 
     /** Emits when MediaStore content changes (new/deleted/modified files). */
@@ -580,6 +583,31 @@ class AndroidMediaRepository(
         val merged = (validItems + unindexedItems).sortedWith(mediaComparator(sortMode, sortOrder))
         emit(merged)
     }.flowOn(Dispatchers.IO)
+
+    override suspend fun classificationInventory(): List<MediaItem> = withContext(Dispatchers.IO) {
+        val selection = buildString {
+            append("${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) append(" AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) append(" AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0")
+        }
+        val cursor = contentResolver.query(unifiedUri, fileProjection, selection,
+            arrayOf(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()), null)
+            ?: throw IllegalStateException("Video inventory is unavailable")
+        val visibility = mutableMapOf<File, Boolean>()
+        fun visible(dir: File): Boolean = visibility.getOrPut(dir) {
+            !dir.name.startsWith('.') && !File(dir, ".nomedia").exists() &&
+                (dir.parentFile?.let { visible(it) } != false)
+        }
+        readMediaItemsFromCursor(cursor).filter { item ->
+            currentCoroutineContext().ensureActive()
+            val file = File(item.folderPath)
+            item.isVideo && file.isAbsolute && !file.name.startsWith('.') &&
+                file.parentFile?.let { visible(it) } == true &&
+                OsFileStat.stat(item.folderPath)?.let { stat ->
+                    stat.isRegularFile && stat.size == item.size && stat.modifiedSec == item.dateModified
+                } == true
+        }
+    }
 
     // ─── 搜索 ───
 
