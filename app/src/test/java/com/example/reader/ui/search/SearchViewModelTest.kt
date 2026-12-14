@@ -161,6 +161,25 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun `retry after partial failure queries again and caches only success`() = runTest {
+        val repo = FakeMediaRepository()
+        val vm = SearchViewModel(repo)
+        repo.folderSearchError = RuntimeException("temporary failure")
+        vm.onQueryChange("cam")
+        advanceUntilIdle()
+        assertNotNull(vm.state.value.error)
+
+        repo.folderSearchError = null
+        vm.onQueryChange("cam")
+        advanceUntilIdle()
+        assertNull(vm.state.value.error)
+        assertEquals(2, repo.searchFoldersCallCount)
+        vm.onQueryChange("cam")
+        advanceUntilIdle()
+        assertEquals(2, repo.searchFoldersCallCount)
+    }
+
+    @Test
     fun `CancellationException is not swallowed`() = runTest {
         val repo = FakeMediaRepository()
         repo.searchError = CancellationException("取消")

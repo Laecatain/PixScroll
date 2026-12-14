@@ -217,7 +217,7 @@ class SearchIndex {
     fun upsert(newEntries: List<SearchableMediaEntry>) {
         if (newEntries.isEmpty()) return
         synchronized(lock) {
-            val map = entries.associateBy { it.id }.toMutableMap()
+            val map = entries.associateByTo(LinkedHashMap(entries.size + newEntries.size)) { it.id }
             newEntries.forEach { map[it.id] = it }
             entries = map.values.toList()
         }

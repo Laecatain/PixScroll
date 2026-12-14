@@ -47,6 +47,11 @@ import com.example.reader.util.dataStore
 enum class SortMode { NAME, DATE, SIZE }
 enum class SortOrder { ASC, DESC }
 
+internal fun mediaVisibilityClause(sdk: Int): String = buildString {
+    if (sdk >= Build.VERSION_CODES.Q) append(" AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0")
+    if (sdk >= Build.VERSION_CODES.R) append(" AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0")
+}
+
 interface MediaRepository {
     fun getAllFolders(
         sortMode: SortMode = SortMode.DATE,
@@ -198,10 +203,7 @@ class AndroidMediaRepository(
             MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            selection.append(" AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0")
-            selection.append(" AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0")
-        }
+        selection.append(mediaVisibilityClause(Build.VERSION.SDK_INT))
 
         if (!includeHidden) {
             val hiddenParents = getHiddenFolderParentIds()
@@ -587,8 +589,7 @@ class AndroidMediaRepository(
     override suspend fun classificationInventory(): List<MediaItem> = withContext(Dispatchers.IO) {
         val selection = buildString {
             append("${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) append(" AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) append(" AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0")
+            append(mediaVisibilityClause(Build.VERSION.SDK_INT))
         }
         val cursor = contentResolver.query(unifiedUri, fileProjection, selection,
             arrayOf(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()), null)
@@ -645,10 +646,7 @@ class AndroidMediaRepository(
             MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            selection.append(" AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0")
-            selection.append(" AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0")
-        }
+        selection.append(mediaVisibilityClause(Build.VERSION.SDK_INT))
 
         val hiddenParents = getHiddenFolderParentIds()
         if (hiddenParents.isNotEmpty()) {
@@ -759,27 +757,10 @@ class AndroidMediaRepository(
         sortOrder: SortOrder,
         mediaType: Int? = null
     ): Pair<List<MediaItem>, String> {
-        val baseSelection = if (mediaType != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                "${MediaStore.Files.FileColumns.PARENT} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0" +
-                    " AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0"
-            } else {
-                "${MediaStore.Files.FileColumns.PARENT} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
-            }
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                "${MediaStore.Files.FileColumns.PARENT} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)" +
-                    " AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0" +
-                    " AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0"
-            } else {
-                "${MediaStore.Files.FileColumns.PARENT} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)"
-            }
-        }
+        val typeFilter = if (mediaType != null) "= ?" else "IN (?, ?)"
+        val baseSelection = "${MediaStore.Files.FileColumns.PARENT} = ?" +
+            " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} $typeFilter" +
+            mediaVisibilityClause(Build.VERSION.SDK_INT)
 
         val selectionArgs = if (mediaType != null) {
             arrayOf(
