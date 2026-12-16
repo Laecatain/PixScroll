@@ -122,6 +122,17 @@ internal class ClassificationSelfCheck(private val stop: AtomicBoolean) {
                 it.checkPages(visible, ids)
             }
         }
+        step("生成并核对 v1 回滚副本") {
+            val original = candidate.readBytes()
+            val rollback = File(directory, "synthetic.rollback.json")
+            exportPrototypeRollback(candidate, rollback)
+            check(after.matches(ClassificationStorage(rollback).load()))
+            val rebuilt = File(directory, "rebuilt.candidate.db")
+            PrototypeMigration().migrate(rollback, rebuilt)
+            PrototypeStore.open(rebuilt).use { it.verifyState(after) }
+            check(bytes.contentEquals(source.readBytes()))
+            check(original.contentEquals(candidate.readBytes()))
+        }
         backup(directory, candidate, after)
     }
 

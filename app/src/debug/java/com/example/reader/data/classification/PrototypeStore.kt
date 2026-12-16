@@ -18,6 +18,10 @@ internal class PrototypeStore private constructor(private val db: SQLiteDatabase
                 .bufferedReader().use { it.readText() }.replace("\r\n", "\n")
                 .split(';').map { it.trim() }.filter { it.isNotEmpty() }
         }
+        private val checkOrder by lazy {
+            checkNotNull(PrototypeStore::class.java.classLoader?.getResourceAsStream("classification/check_order.sql"))
+                .bufferedReader().use { it.readText() }
+        }
         private val digest = Regex("[0-9a-f]{64}")
 
         fun create(file: File): PrototypeStore = connect(file, create = true)
@@ -103,6 +107,7 @@ internal class PrototypeStore private constructor(private val db: SQLiteDatabase
         check(db.number("PRAGMA foreign_keys") == 1L)
         db.rawQuery("PRAGMA foreign_key_check", null).use { check(!it.moveToFirst()) }
         db.rawQuery("PRAGMA integrity_check", null).use { check(it.count == 1 && it.moveToFirst() && it.getString(0) == "ok") }
+        check(db.number(checkOrder) == 0L) { "Invalid classification ordering" }
     }
 
     fun initialize(state: ClassificationState) = initialize(state, null)

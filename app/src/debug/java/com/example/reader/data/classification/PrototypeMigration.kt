@@ -40,17 +40,7 @@ internal class PrototypeMigration(
             check(Files.isRegularFile(staged.toPath(), NOFOLLOW_LINKS))
             check(directory.listFiles()?.singleOrNull() == staged) { "Candidate is not standalone" }
             // Check the original bytes again, not just parsed values or timestamps.
-            Files.newInputStream(source.toPath(), NOFOLLOW_LINKS).use { input ->
-                val buffer = ByteArray(8192)
-                var remaining = size
-                while (remaining > 0) {
-                    val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                    check(n > 0)
-                    hash.update(buffer, 0, n)
-                    remaining -= n
-                }
-                check(input.read() == -1 && bytes.contentEquals(hash.digest()))
-            }
+            check(bytes.contentEquals(boundedDigest(source, size)))
             requireVacant(target)
             // ATOMIC_MOVE may replace an existing file. link(2) fails if the name was taken.
             Files.createLink(target.toPath(), staged.toPath())

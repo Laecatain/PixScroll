@@ -72,9 +72,23 @@
 
 ## Debug 隔离原型与本轮离线验证
 
-[原生 SQLite 原型](../app/src/debug/java/com/example/reader/data/classification/PrototypeStore.kt)和[建表 SQL](../app/src/debug/resources/classification/prototype.sql)仅在 debug 源集中，不接入正式仓库。[候选迁移](../app/src/debug/java/com/example/reader/data/classification/PrototypeMigration.kt)由调用方显式提供冻结的独立 v1 副本和独占、不备份私有目录中的规范绝对路径（目标后缀 `.candidate.db`）。严格拒绝缺失、未知扩展、重复或有损数据；事务初始化并保存源 SHA-256，关库重开后验完整性、外键、摘要、四张映射及集合顺序，包括空人物覆盖和失联纠错。复核源字节后仅对无边车的已关闭候选建立硬链接；目标或其边车已存在、文件系统不支持硬链接等均不覆盖或降级。没有自动迁移、活动指针、切换、恢复或反向导出；仍需全量读入状态，不代表已解决堆内存或分页问题。
+[原生 SQLite 原型](../app/src/debug/java/com/example/reader/data/classification/PrototypeStore.kt)和[建表 SQL](../app/src/debug/resources/classification/prototype.sql)仅在 debug 源集中，不接入正式仓库。[候选迁移](../app/src/debug/java/com/example/reader/data/classification/PrototypeMigration.kt)由调用方显式提供冻结的独立 v1 副本和独占、不备份私有目录中的规范绝对路径（目标后缀 `.candidate.db`）。严格拒绝缺失、未知扩展、重复或有损数据；事务初始化并保存源 SHA-256，关库重开后验完整性、外键、摘要、四张映射及集合顺序，包括空人物覆盖和失联纠错。复核源字节后仅对无边车的已关闭候选建立硬链接；目标或其边车已存在、文件系统不支持硬链接等均不覆盖或降级。没有自动迁移、活动指针或正式库切换。迁移和反向导出仍需全量读入状态。
 
-JVM 验收通过 238 项，其中 [7 项迁移测试](../app/src/testDebug/java/com/example/reader/data/classification/PrototypeMigrationTest.kt)使用临时文件与可注入候选库替身，**没有执行 Android SQLite**。桌面[专用测试](../tools/test_classification_sqlite.py)使用 Python 标准库 sqlite3（本轮 SQLite 3.53.1），从项目根目录执行：
+### 验证迁移后的纠错能否回到 v1
+
+[回滚副本](../app/src/debug/java/com/example/reader/data/classification/PrototypeCandidateExport.kt)只在 Debug 私有目录内创建新的明文 `.rollback.json`。要求候选库已关闭、冻结、无日志边车，目录由调用方独占。与候选库加密导出共用复制流程，限制主库为 1 字节至 128 MiB，只用 SQLite 打开副本。发布前重新计算原库 SHA-256 并复核边车。库内的 `sourceDigest` 只代表最初导入的 JSON，不能证明后续纠错已保存。
+
+正式写入器按 v1 上限写入暂存文件，严格解析器逐行比对，再用正式读取器复核四张映射及内部顺序。目标或对应的 `.new` 已存在就拒绝。只能通过硬链接发布新文件，不能覆盖原档或直接降级。硬链接成功后若清理失败，目标可能已经完整存在，需先复核。文件大小限制无法保证堆峰值，摘要复核也不能替代独占访问。
+
+- [JVM 测试](../app/src/testDebug/java/com/example/reader/data/classification/PrototypeMigrationTest.kt)使用真实 v1 文件和文件系统，注入候选库读写。覆盖新增纠错、失联纠错、空人物覆盖、读失败、行数超限、键不一致、同长换源、迟到的边车、目标抢占和失败后重试。Android 驱动的完整往返已加入[手动自检](classification-self-check.md)，尚未在设备执行。
+- [桌面 SQLite 测试](../tools/test_classification_sqlite_recovery.py)可用 `python -B -m unittest tools.test_classification_sqlite_recovery` 运行。共用[顺序查询](../app/src/debug/resources/classification/check_order.sql)，确认 14 种能通过 SQLite 完整性检查的异常被拒绝，涵盖非整数位置、同一身份占多个映射位置和多个身份共用同一位置。允许删除后的空位和两张表独立排序。
+- 桌面子进程使用 DELETE 日志和 FULL 同步，在一笔事务中把 200 个合成身份减到 100 个并增加代次。提交前强制退出时，确认日志存在且主库字节已改变，重开恢复第 2 代的 200 个身份。提交后强制退出则保留第 3 代的 100 个身份。两次都检查九张业务表的有序内容、完整性、外键和日志清理。Android 原型仍拒绝带边车的候选库，未验证 Android 日志恢复、断电、真实磁盘耗尽或目录项持久性。
+
+本次回归通过 JVM 288 项（含迁移和回滚 11 项）、Python unittest 56 项、分类规则 9 项和导入预检 51 项。
+
+### 早期迁移与规模测试记录
+
+首次迁移原型验收通过 JVM 238 项，其中 [7 项迁移测试](../app/src/testDebug/java/com/example/reader/data/classification/PrototypeMigrationTest.kt)使用临时文件与可注入候选库替身，**没有执行 Android SQLite**。桌面[专用测试](../tools/test_classification_sqlite.py)使用 Python 标准库 sqlite3（SQLite 3.53.1），从项目根目录执行：
 
 ```sh
 python -B -m unittest discover -s tools -p test_classification_sqlite.py

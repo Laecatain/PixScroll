@@ -19,6 +19,7 @@ class PrototypeMigrationTest {
     @get:Rule val temporary = TemporaryFolder()
     private val source get() = File(temporary.root, "copy.json").canonicalFile
     private val target get() = File(temporary.root, "test.candidate.db").canonicalFile
+    private val rollback get() = File(temporary.root, "test.rollback.json").canonicalFile
     private val identity = VideoIdentity("test:1", VideoStamp("片.mp4", "/test/片.mp4", 5000000000L, 101))
     private val orphan = identity.copy(stamp = identity.stamp.copy(dateModified = 102))
     private val group = PersonGroup(UUID(1, 2), "face-group-0001")
@@ -148,5 +149,92 @@ class PrototypeMigrationTest {
         val race = fake { target.writeText("other writer"); it }
         assertThrows(IllegalArgumentException::class.java) { race.migrate(source, target) }
         assertEquals("other writer", target.readText())
+    }
+
+    @Test fun rollbackIncludesCommittedEditsAndPreservesBothInputs() {
+        ClassificationStorage(source).save(state)
+        val original = source.readBytes()
+        fake().migrate(source, target)
+        val candidate = target.readBytes()
+        val edited = saved.updated(corrections = saved.corrections + (identity to labels.reversed().toSet()))
+        exportPrototypeRollback(target, rollback) { copy ->
+            assertArrayEquals(candidate, copy.readBytes())
+            copy.writeText("simulated driver header change")
+            File(copy.path + "-journal").writeText("temporary")
+            edited
+        }
+        assertTrue(edited.matches(ClassificationStorage(rollback).load()))
+        assertArrayEquals(original, source.readBytes())
+        assertArrayEquals(candidate, target.readBytes())
+        assertEquals(setOf(source, target, rollback), temporary.root.canonicalFile.listFiles()!!.toSet())
+    }
+
+    @Test fun failedVerificationLossyRowsAndOverLimitRollbackCanBeRetried() {
+        target.writeText("candidate")
+        assertThrows(IOException::class.java) {
+            exportPrototypeRollback(target, rollback) { throw IOException("simulated read error") }
+        }
+        assertThrows(ClassificationFormatException::class.java) {
+            exportPrototypeRollback(target, rollback) { state.updated(classifications = mapOf("wrong" to row)) }
+        }
+        val error = assertThrows(ClassificationCapacityException::class.java) {
+            exportPrototypeRollback(target, rollback) {
+                state.updated(classifications = (0..MAX_ROWS).associate { it.toString() to row })
+            }
+        }
+        assertEquals(ClassificationLimit.ROWS, error.limit)
+        assertEquals(listOf(target), temporary.root.canonicalFile.listFiles()!!.toList())
+        assertEquals("candidate", target.readText())
+        exportPrototypeRollback(target, rollback) { state }
+        assertTrue(state.matches(ClassificationStorage(rollback).load()))
+    }
+
+    @Test fun changedDatabaseOrLateSidecarsBlockPublication() {
+        target.writeText("candidate")
+        assertThrows(IllegalStateException::class.java) {
+            exportPrototypeRollback(target, rollback) { target.writeText("Candidate"); state }
+        }
+        assertEquals("Candidate", target.readText())
+        assertFalse(rollback.exists())
+        for (suffix in listOf("-journal", "-wal", "-shm")) {
+            val sidecar = File(target.path + suffix)
+            assertThrows(IllegalArgumentException::class.java) {
+                exportPrototypeRollback(target, rollback) { sidecar.writeText("pending"); state }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                exportPrototypeRollback(target, rollback) { error("must not read") }
+            }
+            assertEquals("pending", sidecar.readText())
+            assertFalse(rollback.exists())
+            Files.delete(sidecar.toPath())
+        }
+        assertEquals(listOf(target), temporary.root.canonicalFile.listFiles()!!.toList())
+    }
+
+    @Test fun rollbackCannotReplaceOriginalOrCompetingWriter() {
+        target.writeText("candidate")
+        source.writeText("original")
+        val elsewhere = File(temporary.newFolder("other"), rollback.name).canonicalFile
+        for (file in listOf(source, elsewhere, File(temporary.root, "plain.json").canonicalFile)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                exportPrototypeRollback(target, file) { error("must not read") }
+            }
+        }
+        for (suffix in listOf(".new", "")) {
+            val occupied = File(rollback.path + suffix)
+            assertThrows(IllegalArgumentException::class.java) {
+                exportPrototypeRollback(target, rollback) {
+                    Files.createLink(occupied.toPath(), source.toPath())
+                    state
+                }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                exportPrototypeRollback(target, rollback) { error("must not read") }
+            }
+            assertEquals("original", occupied.readText())
+            Files.delete(occupied.toPath())
+        }
+        assertEquals("original", source.readText())
+        assertEquals("candidate", target.readText())
     }
 }
