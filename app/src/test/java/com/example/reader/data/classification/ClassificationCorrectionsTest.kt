@@ -1,6 +1,7 @@
 package com.example.reader.data.classification
 
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -63,6 +64,100 @@ class ClassificationCorrectionsTest {
         assertTrue(reopened.state.value.openLabelsFor(rotatedId).isEmpty())
         assertTrue(reopened.state.value.pendingOpenLabelsFor(rotatedId).isEmpty())
         assertTrue(reopened.state.value.openLabelsFor(id).isEmpty())
+    }
+
+    @Test fun `v1 cannot distinguish a rejection from removing a previously accepted label`() = runBlocking {
+        val a = video(1)
+        val b = video(2)
+        val first = a.identity()!!
+        val second = b.identity()!!
+        val input = report(row(a, tags = tags("舞台灯")), row(b, tags = tags("舞台灯")))
+        val repo = repository()
+        repo.import(input, listOf(a, b))
+        assertTrue(repo.reviewOpenLabel(first, "舞台灯", null))
+        val rejected = file.readBytes()
+
+        val alternate = File(temp.root, "removed.json")
+        val other = ClassificationRepository(ClassificationStorage(alternate))
+        other.import(input, listOf(a, b))
+        assertTrue(other.reviewOpenLabel(first, "舞台灯", "灯光"))
+        assertTrue(other.reviewOpenLabel(first, "灯光", null, acceptedOnly = true))
+        assertArrayEquals(rejected, alternate.readBytes())
+        val saved = ClassificationStorage(alternate).load()
+        assertEquals(setOf(OpenLabelDecision("舞台灯", null)), saved.openLabelDecisions[first])
+        assertTrue(saved.pendingOpenLabelsFor(first).isEmpty())
+        assertEquals(setOf("舞台灯"), saved.pendingOpenLabelsFor(second))
+    }
+
+    @Test fun `a merged label has no record of the previous names or original intent`() = runBlocking {
+        val video = video(1)
+        val id = video.identity()!!
+        val input = report(row(video, tags = tags("灯光", "布景")))
+        val direct = repository()
+        direct.import(input, listOf(video))
+        assertTrue(direct.reviewOpenLabel(id, "灯光", "舞美"))
+        assertTrue(direct.reviewOpenLabel(id, "布景", "舞美"))
+
+        val alternate = File(temp.root, "merged.json")
+        val merged = ClassificationRepository(ClassificationStorage(alternate))
+        merged.import(input, listOf(video))
+        assertTrue(merged.reviewOpenLabel(id, "灯光", "舞美"))
+        assertTrue(merged.reviewOpenLabel(id, "布景", "舞台设计"))
+        assertTrue(merged.reviewOpenLabel(id, "舞台设计", "舞美", acceptedOnly = true))
+        assertArrayEquals(file.readBytes(), alternate.readBytes())
+        assertTrue(merged.reviewOpenLabel(id, "舞美", "演出", acceptedOnly = true))
+        assertEquals(listOf(OpenLabelDecision("灯光", "演出"), OpenLabelDecision("布景", "演出")),
+            ClassificationStorage(alternate).load().openLabelDecisions.getValue(id).toList())
+    }
+
+    @Test fun `returning one source to pending can preserve a merged label and independent decisions in v1`() = runBlocking {
+        val video = video(1)
+        val id = video.identity()!!
+        val repo = repository()
+        repo.import(report(row(video, tags = tags("灯光", "布景", "舞美", "红幕"))), listOf(video))
+        assertTrue(repo.reviewOpenLabel(id, "灯光", "舞美"))
+        assertTrue(repo.reviewOpenLabel(id, "布景", "舞美"))
+        assertTrue(repo.reviewOpenLabel(id, "红幕", null))
+        val original = file.readBytes()
+        val base = repo.state.value
+        // Exercise the proposed representation on a separate file, without adding a repository action.
+        val remaining = base.openLabelDecisions.getValue(id).filterNot { it.candidate == "灯光" }
+        val simulated = base.updated(openLabelDecisions = mapOf(id to immutableSet(remaining)))
+        val scratch = ClassificationStorage(File(temp.root, "pending.json"))
+        scratch.save(simulated)
+        val saved = scratch.load()
+        assertTrue(saved.matches(simulated))
+        assertEquals(listOf(OpenLabelDecision("布景", "舞美"), OpenLabelDecision("红幕", null)),
+            saved.openLabelDecisions.getValue(id).toList())
+        assertEquals(setOf("舞美"), saved.openLabelsFor(id))
+        assertEquals(setOf("灯光", "舞美"), saved.pendingOpenLabelsFor(id))
+        assertArrayEquals(original, file.readBytes())
+    }
+
+    @Test fun `restore after a hypothetical undo treats the entire video decision row as one key`() = runBlocking {
+        val video = video(1)
+        val id = video.identity()!!
+        val repo = repository()
+        repo.import(report(row(video, tags = tags("灯光", "布景"))), listOf(video))
+        val before = repo.state.value
+        assertTrue(repo.reviewOpenLabel(id, "灯光", null))
+        val one = repo.state.value
+        assertTrue(repo.reviewOpenLabel(id, "布景", "舞美"))
+        val backup = file.readBytes()
+        fun plan(local: ClassificationState) = backup.inputStream().use {
+            planClassificationRestore(local, ClassificationJson(it))
+        }
+
+        // Model a return to each earlier state without implementing an undo or publishing a restore.
+        val absent = plan(before)
+        assertEquals(1, absent.addedCount)
+        assertTrue(absent.state.matches(repo.state.value))
+        val present = plan(one)
+        assertEquals(0, present.addedCount)
+        assertEquals(1, present.conflictCount)
+        assertTrue(present.state.matches(one))
+        assertEquals(setOf("布景"), present.state.pendingOpenLabelsFor(id))
+        assertArrayEquals(backup, file.readBytes())
     }
 
     @Test fun `stale review cannot rename or remove an accepted label with the same name`() = runBlocking {
