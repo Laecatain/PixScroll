@@ -21,6 +21,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -403,6 +404,43 @@ class ClassificationBackupRepositoryTest {
         assertEquals(row, target.state.value.classifications[id.mediaKey])
         assertEquals(2, target.state.value.classifications.size)
         assertTrue(target.state.value.matches(ClassificationStorage(targetFile).load()))
+    }
+
+    @Test fun `failed undo can retry and a successful undo invalidates restore preview`() = runBlocking {
+        val (file, repo) = live()
+        val initial = fullState()
+        ClassificationStorage(file).save(initial)
+        val original = file.readBytes()
+        val inventory = listOf(InventoryRow(id.mediaKey, stamp, true))
+        val opened = checkNotNull(repo.openLabelReview(id, inventory))
+        val edited = checkNotNull(repo.changeOpenLabel(opened, OpenLabelAction.Review("Zed", "Mountain"), inventory))
+        val archive = archiveOf(initial.updated(corrections = initial.corrections + (id to labels)), "incoming")
+        val preview = repo.previewRestore(archive.inputStream(), password())
+        assertEquals(1, preview.addedCount)
+        val saved = file.readBytes()
+        val before = repo.state.value
+        val blocker = File(file.path + ".new")
+        assertTrue(blocker.mkdir())
+        val keep = File(blocker, "keep")
+        try {
+            keep.writeText("occupied")
+            try {
+                repo.changeOpenLabel(edited, OpenLabelAction.Undo, inventory)
+                fail("Expected undo write failure")
+            } catch (_: IOException) {
+                assertSame(before, repo.state.value)
+                assertArrayEquals(saved, file.readBytes())
+            }
+        } finally {
+            keep.delete()
+            assertTrue(blocker.delete())
+        }
+        val restored = checkNotNull(repo.changeOpenLabel(edited, OpenLabelAction.Undo, inventory))
+        assertArrayEquals(original, file.readBytes())
+        assertFalse(repo.applyRestore(preview))
+        assertTrue(repo.applyRestore(repo.previewRestore(archive.inputStream(), password())))
+        assertNull(repo.changeOpenLabel(restored, OpenLabelAction.Review("Zed", null), inventory))
+        assertTrue(repo.state.value.matches(ClassificationStorage(file).load()))
     }
 
     @Test fun `restore capacity failure uses the existing type and changes nothing`() = runBlocking {

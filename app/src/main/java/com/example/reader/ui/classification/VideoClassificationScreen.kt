@@ -65,12 +65,9 @@ fun VideoClassificationScreen(
     var editing by remember { mutableStateOf<MediaItem?>(null) }
     var correctingPeople by remember { mutableStateOf(false) }
     var reviewingOpen by remember { mutableStateOf(false) }
-    var editingAccepted by remember { mutableStateOf(false) }
     var selectedPeopleVideos by remember { mutableStateOf(emptySet<Uri>()) }
     var mergingWith by remember { mutableStateOf<PersonGroup?>(null) }
     var selectedOpenLabels by remember { mutableStateOf(emptySet<String>()) }
-    var editingOpen by remember { mutableStateOf<String?>(null) }
-    var openName by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf(emptySet<ClassificationLabel>()) }
     var group by remember { mutableStateOf<PersonGroup?>(null) }
     var query by remember { mutableStateOf("") }
@@ -117,9 +114,6 @@ fun VideoClassificationScreen(
         selectedOpenLabels = emptySet()
         editing = null
         reviewingOpen = false
-        editingAccepted = false
-        editingOpen = null
-        openName = ""
         query = ""
         reset = false
         capacityError = null
@@ -299,7 +293,7 @@ fun VideoClassificationScreen(
                         }
                         Row {
                             TextButton(enabled = item.uri != null, onClick = { item.uri?.let(onPlay) }) { Text("播放") }
-                            TextButton(enabled = !busy, onClick = { editing = item; reviewingOpen = false; editingOpen = null }) { Text("纠正标签") }
+                            TextButton(enabled = !busy, onClick = { editing = item; reviewingOpen = false }) { Text("纠正标签") }
                         }
                     }
                     HorizontalDivider()
@@ -414,59 +408,38 @@ fun VideoClassificationScreen(
             } }, confirmButton = { TextButton(onClick = { mergingWith = null }) { Text("取消") } })
     }
     editing?.let { item ->
-        val excluded = saved.excludedLabelsFor(item)
-        val available = saved.classificationFor(item)?.labels.orEmpty() + excluded
-        AlertDialog(onDismissRequest = { editing = null }, title = { Text("纠正标签") },
-            text = { LazyColumn(Modifier.heightIn(max = 340.dp)) {
-                item {
-                    TextButton(onClick = { reviewingOpen = !reviewingOpen; editingOpen = null }) {
-                        Text(if (reviewingOpen) "收起开放标签" else "查看开放标签候选与已接受标签")
-                    }
-                }
-                if (reviewingOpen) {
-                    items(saved.pendingOpenLabelsFor(item).sorted()) { label ->
-                        Row {
-                            TextButton(enabled = !busy, onClick = { editingOpen = label; openName = label; editingAccepted = false }) { Text("审核：$label") }
-                            TextButton(enabled = !busy, onClick = {
-                                runOperation {
-                                    if (repository.reviewOpenLabel(item, label, null) &&
-                                        !editingAccepted && editingOpen == label
-                                    ) {
-                                        editingOpen = null
-                                        openName = ""
-                                    }
-                                }
-                            }) { Text("拒绝") }
+        if (reviewingOpen) {
+            OpenLabelReviewDialog(
+                item, repository, media,
+                onInventory = { inventory = it },
+                onBack = { reviewingOpen = false },
+                onUnavailable = {
+                    reviewingOpen = false
+                    editing = null
+                    selectedOpenLabels = emptySet()
+                    group = null
+                    selectedPeopleVideos = emptySet()
+                    correctingPeople = false
+                    message = "视频、权限或标签状态可能已变化，请刷新后重新打开。"
+                },
+            )
+        } else {
+            val excluded = saved.excludedLabelsFor(item)
+            val available = saved.classificationFor(item)?.labels.orEmpty() + excluded
+            AlertDialog(onDismissRequest = { editing = null }, title = { Text("纠正标签") },
+                text = { LazyColumn(Modifier.heightIn(max = 340.dp)) {
+                    item {
+                        TextButton(enabled = !busy, onClick = { reviewingOpen = true }) {
+                            Text("查看开放标签候选与已接受标签")
                         }
                     }
-                    items(saved.openLabelsFor(item).sorted()) { label ->
-                        TextButton(enabled = !busy, onClick = { editingOpen = label; openName = label; editingAccepted = true }) { Text("编辑：$label") }
+                    items(available.sortedBy { it.displayName }) { label ->
+                        TextButton(enabled = !busy, onClick = {
+                            runOperation { repository.setLabelExcluded(item, label, label !in excluded) }
+                        }) { Text("${if (label in excluded) "恢复" else "排除"} ${label.displayName}") }
                     }
-                    if (editingOpen != null) item {
-                        OutlinedTextField(openName, { if (it.length <= 32) openName = it }, label = { Text("标签名称，可改为已有名称") }, singleLine = true)
-                        Row {
-                            TextButton(enabled = !busy && openName.isNotBlank(), onClick = {
-                                val source = editingOpen ?: return@TextButton
-                                val target = openName
-                                runOperation {
-                                    val ok = if (editingAccepted) repository.editOpenLabel(item, source, target)
-                                        else repository.reviewOpenLabel(item, source, target)
-                                    if (ok) editingOpen = null else message = "标签未保存，请检查名称。"
-                                }
-                            }) { Text("保存标签") }
-                            if (editingAccepted) TextButton(enabled = !busy, onClick = {
-                                val source = editingOpen ?: return@TextButton
-                                runOperation { if (repository.editOpenLabel(item, source, null)) editingOpen = null }
-                            }) { Text("移除") }
-                        }
-                    }
-                }
-                items(available.sortedBy { it.displayName }) { label ->
-                    TextButton(enabled = !busy, onClick = {
-                        runOperation { repository.setLabelExcluded(item, label, label !in excluded) }
-                    }) { Text("${if (label in excluded) "恢复" else "排除"} ${label.displayName}") }
-                }
-            } }, confirmButton = { TextButton(onClick = { editing = null }) { Text("完成") } })
+                } }, confirmButton = { TextButton(onClick = { editing = null }) { Text("完成") } })
+        }
     }
     capacityError?.let { reason ->
         AlertDialog(onDismissRequest = { capacityError = null }, title = { Text("分类存档容量已达上限") },

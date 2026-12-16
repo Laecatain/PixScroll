@@ -24,6 +24,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
     private val mutex = Mutex()
     private val previewOwner = Any()
     private val restoreOwner = Any()
+    private val reviewOwner = Any()
     private var revision = 0L
     @Volatile private var loaded = false
 
@@ -238,22 +239,38 @@ class ClassificationRepository internal constructor(private val storage: Classif
         candidate: String,
         acceptedName: String?,
         acceptedOnly: Boolean = false,
-    ): Boolean {
-        val key = openLabelKey(normalizeOpenLabel(candidate) ?: return false)
-        val normalized = acceptedName?.let { normalizeOpenLabel(it) ?: return false }
-        return editState { current ->
-            val prior = current.openLabelDecisions[identity].orEmpty()
-            val edits = if (!acceptedOnly) {
-                val pending = current.pendingOpenLabelsFor(identity)
-                    .firstOrNull { openLabelKey(it) == key } ?: return@editState null
-                if (prior.size >= MAX_OPEN_LABEL_DECISIONS) throw ClassificationCapacityException(ClassificationLimit.DECISIONS)
-                prior + OpenLabelDecision(pending, normalized)
-            } else {
-                val existing = prior.filter { it.acceptedName?.let(::openLabelKey) == key }
-                if (existing.isEmpty()) return@editState null
-                prior.map { if (it in existing) it.copy(acceptedName = normalized) else it }
-            }
-            current.updated(openLabelDecisions = current.openLabelDecisions + (identity to immutableSet(edits)))
+    ): Boolean = editState { it.reviewedLabel(identity, candidate, acceptedName, acceptedOnly) }
+
+    // Unlike import, review must never follow a stamp to a different URI.
+    private fun VideoIdentity.visibleIn(inventory: List<InventoryRow>): Boolean =
+        inventory.singleOrNull { it.mediaKey == mediaKey }?.identity() == this
+
+    internal suspend fun openLabelReview(
+        identity: VideoIdentity, inventory: List<InventoryRow>,
+    ): OpenLabelReview? = withContext(Dispatchers.IO) {
+        if (!identity.visibleIn(inventory)) return@withContext null
+        mutex.withLock {
+            loadLocked()
+            val current = state.value
+            if (current.classifications[identity.mediaKey]?.identity != identity) return@withLock null
+            OpenLabelReview(reviewOwner, revision, identity, current)
+        }
+    }
+
+    internal suspend fun changeOpenLabel(
+        review: OpenLabelReview, action: OpenLabelAction, inventory: List<InventoryRow>,
+    ): OpenLabelReview? = withContext(Dispatchers.IO) {
+        if (!review.identity.visibleIn(inventory)) {
+            review.close()
+            return@withContext null
+        }
+        mutex.withLock {
+            // The review can only originate from a successful load in this repository.
+            val (next, result) = review.plan(reviewOwner, revision, state.value, action) ?: return@withLock null
+            currentCoroutineContext().ensureActive()
+            if (!review.isCurrent(reviewOwner, revision, state.value)) return@withLock null
+            if (result !== review) updateLocked(next)
+            result
         }
     }
 

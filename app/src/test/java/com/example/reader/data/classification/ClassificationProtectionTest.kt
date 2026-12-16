@@ -1,5 +1,6 @@
 package com.example.reader.data.classification
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -134,6 +135,68 @@ class ClassificationProtectionTest {
         }
         assertSame(before, repo.state.value)
         assertArrayEquals(bytes, file.readBytes())
+    }
+
+    @Test fun `a full decision row permits edits reopening and undo but not another candidate`() = runBlocking {
+        val decisions = (1 until MAX_OPEN_LABEL_DECISIONS).map { OpenLabelDecision("tag $it", null) } +
+            OpenLabelDecision("Lake", "Water")
+        val imported = old.copy(openTags = old.openTags + OpenTag("New", 1))
+        storage.save(original.updated(classifications = mapOf(id.mediaKey to imported),
+            openLabelDecisions = mapOf(id to decisions.toSet())))
+        val bytes = file.readBytes()
+        val repo = ClassificationRepository(storage)
+        val inventory = listOf(row)
+        val review = checkNotNull(repo.openLabelReview(id, inventory))
+        try {
+            repo.changeOpenLabel(review, OpenLabelAction.Review("New", null), inventory)
+            fail("Expected decision capacity error")
+        } catch (e: ClassificationCapacityException) {
+            assertEquals(ClassificationLimit.DECISIONS, e.limit)
+        }
+        assertArrayEquals(bytes, file.readBytes())
+        val renamed = checkNotNull(repo.changeOpenLabel(review, OpenLabelAction.Edit("Water", "Sea"), inventory))
+        assertEquals(setOf("Sea"), renamed.accepted)
+        val reopened = checkNotNull(repo.changeOpenLabel(renamed, OpenLabelAction.Reopen("Lake"), inventory))
+        assertEquals(MAX_OPEN_LABEL_DECISIONS - 1, reopened.decisions.size)
+        val undone = checkNotNull(repo.changeOpenLabel(reopened, OpenLabelAction.Undo, inventory))
+        assertEquals(MAX_OPEN_LABEL_DECISIONS, undone.decisions.size)
+        assertEquals(renamed.decisions.toList(), storage.load().openLabelDecisions.getValue(id).toList())
+    }
+
+    @Test fun `oversized rename preserves disk state and the previous undo`() = runBlocking {
+        // Fill v1 with same-width synthetic keys. Measure row overhead with the real writer.
+        fun size(state: ClassificationState) = ByteArrayOutputStream().also {
+            writeClassificationState(it, state)
+        }.size()
+        fun filler(n: Int, length: Int) = id.copy(mediaKey = "old:$n",
+            stamp = id.stamp.copy(path = "/" + "山".repeat(length) + "/a.mp4"))
+        val base = original.updated(openLabelDecisions = mapOf(id to setOf(OpenLabelDecision("Lake", "ABC"))))
+        val bytes = size(base)
+        val emptyCost = size(base.updated(corrections = base.corrections +
+            (filler(10000, 1) to old.labels))) - bytes - 3
+        val budget = 32 * 1024 * 1024 - bytes
+        val fullCost = emptyCost + 8000 * 3
+        val count = (budget - emptyCost - 3) / fullCost
+        val last = (budget - count * fullCost - emptyCost) / 3
+        val padding = (0..count).associate { n -> filler(10000 + n, if (n == count) last else 8000) to old.labels }
+        storage.save(base.updated(corrections = base.corrections + padding))
+        val repo = ClassificationRepository(storage)
+        val rows = listOf(row)
+        val review = checkNotNull(repo.openLabelReview(id, rows))
+        val changed = checkNotNull(repo.changeOpenLabel(review, OpenLabelAction.Edit("ABC", "DEF"), rows))
+        val before = repo.state.value
+        val saved = file.readBytes()
+        try {
+            repo.changeOpenLabel(changed, OpenLabelAction.Edit("DEF", "湖".repeat(32)), rows)
+            fail("Expected byte capacity error")
+        } catch (e: ClassificationCapacityException) {
+            assertEquals(ClassificationLimit.BYTES, e.limit)
+        }
+        assertSame(before, repo.state.value)
+        assertArrayEquals(saved, file.readBytes())
+        val undone = checkNotNull(repo.changeOpenLabel(changed, OpenLabelAction.Undo, rows))
+        assertEquals(setOf("ABC"), undone.accepted)
+        assertTrue(repo.state.value.matches(storage.load()))
     }
 
     @Test fun `capacity counts nested objects and actual multibyte serialization`() {
