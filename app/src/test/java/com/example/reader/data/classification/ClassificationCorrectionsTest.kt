@@ -87,6 +87,31 @@ class ClassificationCorrectionsTest {
         assertEquals(setOf("灯光"), latest.pendingOpenLabelsFor(id))
     }
 
+    @Test fun `full reset followed by the same report cannot revive names or stale undo`() = runBlocking {
+        val inventory = (1..3).map(::video)
+        val id = inventory.first().identity()!!
+        val input = report(*inventory.map { row(it, tags = tags("灯光")) }.toTypedArray())
+        val repo = repository()
+        repo.import(input, inventory)
+        for (row in inventory.drop(1)) assertTrue(repo.reviewOpenLabel(row.identity()!!, "灯光", "舞美"))
+        val opened = checkNotNull(repo.openLabelReview(id, inventory))
+        val lookup = checkNotNull(repo.lookupOpenLabel(opened, "灯光", inventory))
+        assertEquals("舞美", lookup.reference?.name)
+        val use = OpenLabelAction.Review("灯光", "舞美", lookup)
+        val edited = checkNotNull(repo.changeOpenLabel(opened, use, inventory))
+        repo.clearClassifications(resetCorrections = true)
+        assertTrue(ClassificationStorage(file).load().matches(ClassificationState()))
+        repo.import(input, inventory)
+        val bytes = file.readBytes()
+        assertNull(repo.changeOpenLabel(opened, use, inventory))
+        assertNull(repo.changeOpenLabel(edited, OpenLabelAction.Undo, inventory))
+        val fresh = checkNotNull(repo.openLabelReview(id, inventory))
+        assertTrue(fresh.accepted.isEmpty())
+        assertEquals(setOf("灯光"), fresh.pending)
+        assertNull(checkNotNull(repo.lookupOpenLabel(fresh, "灯光", inventory)).reference)
+        assertArrayEquals(bytes, file.readBytes())
+    }
+
     @Test fun `v1 cannot distinguish a rejection from removing a previously accepted label`() = runBlocking {
         val a = video(1)
         val b = video(2)

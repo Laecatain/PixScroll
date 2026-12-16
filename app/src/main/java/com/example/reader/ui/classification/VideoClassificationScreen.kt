@@ -100,12 +100,8 @@ fun VideoClassificationScreen(
         }
     }
 
-    fun clearRestoredUi() {
-        preview = null
-        pendingExport = null
-        fingerprintDialog = null
-        hashing = null
-        fingerprintBatch = "1"
+    // Selected names can keep a chip visible even after its last classification is gone.
+    fun clearTagSelections() {
         selected = emptySet()
         group = null
         correctingPeople = false
@@ -114,6 +110,15 @@ fun VideoClassificationScreen(
         selectedOpenLabels = emptySet()
         editing = null
         reviewingOpen = false
+    }
+
+    fun clearRestoredUi() {
+        preview = null
+        pendingExport = null
+        fingerprintDialog = null
+        hashing = null
+        fingerprintBatch = "1"
+        clearTagSelections()
         query = ""
         reset = false
         capacityError = null
@@ -353,7 +358,11 @@ fun VideoClassificationScreen(
             text = { Text("清除本机保存的标签、人物组和纠正记录，不会删除视频或已导出的文件。") },
             confirmButton = { TextButton(onClick = {
                 reset = false
-                runOperation { repository.clearClassifications(resetCorrections = true); selected = emptySet(); group = null; message = "已清除标签数据。" }
+                runOperation {
+                    repository.clearClassifications(resetCorrections = true)
+                    clearTagSelections()
+                    message = "已清除标签数据。"
+                }
             }) { Text("清除") } }, dismissButton = { TextButton(onClick = { reset = false }) { Text("取消") } })
     }
     preview?.let { report ->

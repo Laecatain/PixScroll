@@ -624,6 +624,34 @@ class ClassificationBackupRepositoryTest {
         assertEquals(setOf(ClassificationLabel.HD), preview.merged.corrections[id.copy(stamp = stamp.copy(dateModified = 2))])
     }
 
+    @Test fun `an extra local v1 dictionary cannot survive export or a normal edit`() = runBlocking {
+        val (file, repo) = live()
+        val storage = ClassificationStorage(file)
+        storage.save(fullState())
+        val canonical = file.readBytes()
+        val extension = """"personalAliases":[{"candidate":"Zed","name":"City"}],"""
+        file.writeText(file.readText().replaceFirst("{", "{$extension"))
+        val extended = file.readBytes()
+
+        // Characterize the existing v1 reader. This is a synthetic compatibility probe, not a schema.
+        assertThrows(ClassificationFormatException::class.java) {
+            ClassificationJson(extended.inputStream()).readSnapshot()
+        }
+        repo.load()
+        assertTrue(fullState().matches(repo.state.value))
+        val output = ByteArrayOutputStream()
+        repo.exportBackup(output, password())
+        ClassificationBackupFormat.withPasswordBlocking(password()) { cipher ->
+            cipher.withDecrypted(output.toByteArray().inputStream()) { plain ->
+                assertArrayEquals(canonical, plain.readBytes())
+            }
+        }
+        assertArrayEquals(extended, file.readBytes())
+        repo.setExcluded(id, ClassificationLabel.HD, true)
+        assertFalse(file.readText().contains("personalAliases"))
+        assertEquals(setOf(ClassificationLabel.HD), storage.load().corrections[id])
+    }
+
     @Test fun `unsupported authenticated snapshot is rejected without touching state or file`() {
         val (targetFile, target) = live()
         val plain = """{"schemaVersion":1,"classifications":[],"corrections":[],"extra":[]}""".toByteArray()

@@ -48,6 +48,43 @@ class OpenLabelReviewTest {
         return next
     }
 
+    @Test fun `repeat naming across cold sessions depends on visible evidence not the number of restarts`() = runBlocking {
+        val rows = (1..12).map { i ->
+            InventoryRow("test:$i", VideoStamp("clip.mp4", "/batch$i/clip.mp4", 100, 10), true)
+        }
+        val initial = ClassificationState(classifications = rows.associate { row ->
+            val identity = checkNotNull(row.identity())
+            identity.mediaKey to VideoClassification(identity, emptySet(), emptySet(), setOf(OpenTag("灯光", 2)))
+        })
+        suspend fun countReferences(batchSize: Int, retainVisibility: Boolean): Int {
+            disk.save(initial)
+            var hits = 0
+            for (batch in rows.chunked(batchSize)) {
+                val repo = ClassificationRepository(disk)
+                val visible = if (retainVisibility) rows else batch
+                for (row in batch) {
+                    val current = checkNotNull(repo.openLabelReview(checkNotNull(row.identity()), visible))
+                    val result = checkNotNull(repo.lookupOpenLabel(current, "灯光", visible))
+                    result.reference?.let {
+                        assertEquals("舞美", it.name)
+                        hits++
+                    }
+                    // The same explicit choice is made even if the user has to type it.
+                    val choice = Review("灯光", "舞美", result.takeIf { it.reference != null })
+                    checkNotNull(repo.changeOpenLabel(current, choice, visible)).close()
+                }
+            }
+            val saved = disk.load()
+            assertEquals(12, saved.openLabelDecisions.size)
+            assertTrue(saved.openLabelDecisions.values.all { it == setOf(OpenLabelDecision("灯光", "舞美")) })
+            return hits
+        }
+        assertEquals(10, countReferences(12, retainVisibility = true))
+        assertEquals(10, countReferences(2, retainVisibility = true))
+        assertEquals(4, countReferences(3, retainVisibility = false))
+        assertEquals(0, countReferences(2, retainVisibility = false))
+    }
+
     @Test fun `reference is read only and explicit acceptance changes one video with normal undo`() = runBlocking {
         val repo = seed(ids.drop(1).associateWith { setOf(OpenLabelDecision("Lights", "Scenery")) })
         val original = file.readBytes()
