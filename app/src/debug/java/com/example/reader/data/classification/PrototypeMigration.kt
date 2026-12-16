@@ -69,7 +69,7 @@ internal class PrototypeMigration(
 }
 
 // Set/Map.equals ignores order. Both map traversal and nested iteration must survive.
-private fun ClassificationState.matches(other: ClassificationState): Boolean =
+internal fun ClassificationState.matches(other: ClassificationState): Boolean =
     classifications.keys.toList() == other.classifications.keys.toList() &&
         classifications.all { (key, row) ->
             val actual = other.classifications.getValue(key)
@@ -84,7 +84,7 @@ private fun <T> Map<VideoIdentity, Set<T>>.matches(other: Map<VideoIdentity, Set
 
 // The live reader skips extensions, coalesces tags and treats missing files as empty.
 // Use the same bounded parser and field validators, but reject anything we could lose.
-private fun ClassificationJson.readSnapshot(): ClassificationState {
+internal fun ClassificationJson.readSnapshot(): ClassificationState {
     val imported = linkedMapOf<String, VideoClassification>()
     val excluded = linkedMapOf<VideoIdentity, Set<ClassificationLabel>>()
     val overrides = linkedMapOf<VideoIdentity, Set<PersonGroup>>()
