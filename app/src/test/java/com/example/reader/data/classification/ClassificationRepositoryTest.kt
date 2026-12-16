@@ -1,5 +1,6 @@
 package com.example.reader.data.classification
 
+import com.example.reader.data.model.MediaItem
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,6 +30,76 @@ class ClassificationRepositoryTest {
         assertEquals(1, count)
         val text = output.toString(Charsets.UTF_8.name())
         assertEquals("""{"schemaVersion":1,"videos":[{"mediaKey":"content://media/1","name":"猫\"🎬.mp4","path":"/Movies/猫\"🎬.mp4","size":200,"dateModified":100}]}""", text.trimEnd())
+    }
+
+    @Test fun `manifest exports positive display dimensions only without changing identity or saved state`() = runBlocking {
+        val item = MediaItem(null, "clip.mp4", "video/mp4", 200, 100, "/Movies/clip.mp4", width = 1920, height = 1080)
+        fun manifest(row: InventoryRow): String {
+            val output = ByteArrayOutputStream()
+            assertEquals(1, writeInventory(output, listOf(row)))
+            return output.toString(Charsets.UTF_8.name())
+        }
+        for (angle in listOf(0, 90, 180, 270)) {
+            val display = item.copy(orientation = angle).inventoryRow().copy(mediaKey = key)
+            assertEquals(video().identity(), display.identity())
+            val dimensions = if (angle == 90 || angle == 270) "\"width\":1080,\"height\":1920" else "\"width\":1920,\"height\":1080"
+            assertTrue(manifest(display).contains(dimensions))
+        }
+        val record = video().copy(width = 1920, height = 1080)
+        assertEquals(manifest(video()), manifest(record.copy(width = 0)))
+        assertEquals(manifest(video()), manifest(record.copy(height = -1)))
+        val file = File(temp.root, "classifications.json")
+        val repo = ClassificationRepository(ClassificationStorage(file))
+        val preview = repo.previewRows(report(row()).byteInputStream(), listOf(record))
+        assertTrue(repo.applyRows(preview, listOf(record.copy(width = 1280))))
+        val saved = file.readText()
+        assertFalse(saved.contains("\"width\""))
+        assertFalse(saved.contains("\"height\""))
+    }
+
+    @Test fun `no frames cannot overwrite existing labels groups or edits and other rows still import`() = runBlocking {
+        val file = File(temp.root, "classifications.json")
+        val storage = ClassificationStorage(file)
+        val repo = ClassificationRepository(storage)
+        val second = "content://media/2"
+        val inventory = listOf(video(), video(key = second, size = 300))
+        val initial = report(row(visualAndGroups = true), scope = scopeA)
+        assertTrue(repo.applyRows(repo.previewRows(initial.byteInputStream(), inventory), inventory))
+        val id = video().identity()!!
+        repo.setExcluded(id, ClassificationLabel.ANIMATION, true)
+        val previous = repo.state.value
+        val failed = noFramesRow()
+        val onlyFailed = repo.previewRows(report(failed, scopeB).byteInputStream(), inventory)
+        assertEquals(1, onlyFailed.skippedCount)
+        assertEquals(0, onlyFailed.matchedCount)
+        assertFalse(repo.applyRows(onlyFailed, inventory))
+        assertSame(previous, repo.state.value)
+
+        val success = row(key = second, size = 300).dropLast(1) + """, "visualAnalysis":{"status":"LIMITED_SAMPLE","tags":[]}}"""
+        val mixed = repo.previewRows(report("$failed,$success", scopeB).byteInputStream(), inventory)
+        assertEquals(2, mixed.totalCount)
+        assertEquals(1, mixed.matchedCount)
+        assertEquals(1, mixed.skippedCount)
+        assertTrue(repo.applyRows(mixed, inventory))
+        val saved = storage.load()
+        assertEquals(previous.classifications.getValue(key), saved.classifications.getValue(key))
+        assertEquals(previous.corrections, saved.corrections)
+        assertEquals(setOf(ClassificationLabel.ANIMATION), saved.classifications.getValue(second).labels)
+        val rotated = listOf(video(key = "new"), inventory.last())
+        assertTrue(repo.applyRows(repo.previewRows(report("$failed,$success", scopeB).byteInputStream(), rotated), rotated))
+        assertEquals(previous.corrections, repo.state.value.corrections)
+    }
+
+    @Test fun `no frames participates in duplicate checks and cannot bypass validation`() {
+        val index = InventoryIndex(listOf(video()))
+        for (other in listOf(row(size = 201), row(key = "other"))) {
+            val plan = planImport(readReport(report("${noFramesRow()},$other").byteInputStream()), index)
+            assertEquals(2, plan.duplicateCount)
+            assertEquals(0, plan.skippedCount)
+            assertTrue(plan.matched.isEmpty())
+        }
+        val invalid = report(noFramesRow().replace("ANIMATION", "NOT_A_LABEL"))
+        assertThrows(ClassificationFormatException::class.java) { readReport(invalid.byteInputStream()) }
     }
 
     @Test fun `report ignores untrusted display and consumes desktop label and face fields`() {
@@ -205,6 +276,8 @@ class ClassificationRepositoryTest {
             val extra = if (visualAndGroups) """, "visualAnalysis":{"tags":[{"id":"WHITE_HAIR","displayName":"<script>","status":"REVIEW"}]}, "personGroupCandidates":["face-group-0001"]""" else ""
             return """{"mediaKey":"$key","name":"clip.mp4","path":"/Movies/clip.mp4","size":$size,"dateModified":100,"labels":[{"id":"ANIMATION","confidence":0.99}]$extra}"""
         }
+        private fun noFramesRow() = row().dropLast(1) +
+            """, "visualAnalysis":{"tags":[],"status":"NO_FRAMES"},"personGroupCandidates":[]}"""
         private fun report(rows: String, scope: String? = null): String {
             val grouping = scope?.let { """, "personGrouping":{"scope":"$it","status":"REVIEW"}""" }.orEmpty()
             return """{"schemaVersion":1,"results":[$rows]$grouping}"""

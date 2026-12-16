@@ -156,8 +156,14 @@ fun VideoClassificationScreen(
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     TextButton(onClick = { correctingPeople = !correctingPeople; selectedPeopleVideos = emptySet() }) { Text("人物组纠错") }
                     if (correctingPeople) {
-                        TextButton(enabled = !busy && selectedPeopleVideos.isNotEmpty(), onClick = {
-                            val itemsToMove = rows.filter { (item, result) -> item.uri in selectedPeopleVideos && current in result.personGroups }.map { it.first }
+                        // Changing a filter can hide previously checked rows. Never move hidden videos.
+                        val canSplit = selectedPeopleVideos.isNotEmpty() && visible.any { (item, _) ->
+                            item.uri in selectedPeopleVideos
+                        }
+                        TextButton(enabled = !busy && canSplit, onClick = {
+                            val itemsToMove = visible.mapNotNull { (item, _) ->
+                                item.takeIf { it.uri in selectedPeopleVideos }
+                            }
                             runOperation {
                                 val latest = media.classificationInventory()
                                 inventory = latest
@@ -209,7 +215,13 @@ fun VideoClassificationScreen(
     }
     preview?.let { report ->
         AlertDialog(onDismissRequest = { if (!busy) preview = null }, title = { Text("导入预检") },
-            text = { Text("匹配 ${report.matchedCount} / ${report.totalCount}，未找到 ${report.unmatchedCount}，冲突 ${report.conflictCount}，重复 ${report.duplicateCount}。仅保存匹配项；同一视频原自动结果会更新，手动排除仍保留。") },
+            text = {
+                Text(buildString {
+                    append("匹配 ${report.matchedCount} / ${report.totalCount}，未找到 ${report.unmatchedCount}，冲突 ${report.conflictCount}，重复 ${report.duplicateCount}。")
+                    if (report.skippedCount > 0) append("未解码出画面 ${report.skippedCount} 条，已跳过并保留原结果。")
+                    append("仅保存匹配项；同一视频原自动结果会更新，手动排除仍保留。")
+                })
+            },
             confirmButton = { TextButton(enabled = !busy && report.matchedCount > 0, onClick = {
                 preview = null
                 runOperation {

@@ -60,6 +60,7 @@ private fun ClassificationJson.reportRow(): ReportRow {
     var visualLabels = emptySet<ClassificationLabel>()
     var openTags = emptySet<OpenTag>()
     var groupIds = emptySet<String>()
+    var noFrames = false
     obj { field ->
         when {
             identity.read(this, field) -> Unit
@@ -67,6 +68,7 @@ private fun ClassificationJson.reportRow(): ReportRow {
             field == "primaryLabel" -> ClassificationLabel.fromId(string(64))
             field == "visualAnalysis" -> obj { member ->
                 when (member) {
+                    "status" -> noFrames = optionalString() == "NO_FRAMES"
                     "tags" -> visualLabels = labelObjects()
                     "openTags" -> openTags = readOpenTags()
                     else -> skip()
@@ -78,7 +80,7 @@ private fun ClassificationJson.reportRow(): ReportRow {
     }
     return ReportRow(identity.key(), identity.stamp(), immutableSet(
         (labels ?: invalidClassification("Missing classification labels")) + visualLabels,
-    ), groupIds, openTags)
+    ), groupIds, openTags, noFrames)
 }
 
 internal fun ClassificationJson.readOpenTags(): Set<OpenTag> {
@@ -163,11 +165,18 @@ internal class IdentityFields {
 }
 
 internal fun writeInventory(output: OutputStream, inventory: List<InventoryRow>): Int {
-    val usable = inventory.mapNotNull { it.identity() }
+    val usable = inventory.mapNotNull { row -> row.identity()?.let { row to it } }
     if (usable.size > MAX_ROWS) invalidClassification("Inventory exceeds 50,000 videos")
     val writer = jsonWriter(output)
     writer.write("{\"schemaVersion\":1,\"videos\":")
-    writer.jsonArray(usable) { identity -> write('{'.code); jsonIdentity(identity); write('}'.code) }
+    writer.jsonArray(usable) { (row, identity) ->
+        write('{'.code)
+        jsonIdentity(identity)
+        if (row.width > 0 && row.height > 0) {
+            write(",\"width\":${row.width},\"height\":${row.height}")
+        }
+        write('}'.code)
+    }
     writer.write("}\n")
     writer.flush()
     return usable.size

@@ -199,9 +199,10 @@ class ClassificationRepository internal constructor(private val storage: Classif
                 }
                 updateLocked(current.updated(
                     classifications = current.classifications - retiredKeys + retainedGroups,
-                    corrections = rekeyCorrections(current.corrections, index),
-                    personCorrections = rekeyCorrections(current.personCorrections, index),
-                    openLabelDecisions = rekeyCorrections(current.openLabelDecisions, index),
+                    // Never migrate a skipped video's edits independently of its classification.
+                    corrections = rekeyCorrections(current.corrections, index, currentPlan.matched),
+                    personCorrections = rekeyCorrections(current.personCorrections, index, currentPlan.matched),
+                    openLabelDecisions = rekeyCorrections(current.openLabelDecisions, index, currentPlan.matched),
                 ))
             }
             true

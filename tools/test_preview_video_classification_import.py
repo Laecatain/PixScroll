@@ -46,6 +46,77 @@ def run():
     print("14 import preview cases passed")
 
 
+def test_import_precedence():
+    first = dict(mediaKey="new1", path="/A/clip.mp4", name="clip.mp4", size=123, dateModified=456)
+    second = dict(first, mediaKey="new2", path="/B/clip.mp4")
+    no_frames = dict(first, labels=[], visualAnalysis={"status": "NO_FRAMES", "tags": []})
+
+    def check(rows, *expected):
+        outcome = preview([first, second], {"schemaVersion": 1, "results": rows})
+        assert [row["status"] for row in outcome["records"]] == list(expected), outcome
+        for row in outcome["records"]:
+            if row["status"] != "MATCHED":
+                assert set(row) == {"status", "resultIndex"}, row
+
+    duplicate = "DUPLICATE_RESULT"
+    skip = "SKIPPED_NO_FRAMES"
+    # A repeated old source (including uri aliases) can resolve to two different current files.
+    other = dict(second, uri="old")
+    del other["mediaKey"]
+    check([dict(first, mediaKey="old"), other], duplicate, duplicate)
+    check([dict(no_frames, mediaKey="old"), other, first], duplicate, duplicate, duplicate)
+    check([no_frames, dict(first, mediaKey="old")], duplicate, duplicate)
+    check([no_frames, dict(first, size=999)], duplicate, duplicate)
+    check([no_frames, second], skip, "MATCHED")
+    check([dict(no_frames, size=999)], skip)
+    check([dict(no_frames, mediaKey="old", size=999)], skip)
+    check([dict(first, mediaKey=None), dict(second, mediaKey=None)], "MATCHED", "MATCHED")
+    check([dict(first, visualAnalysis={"status": "LIMITED_SAMPLE"})], "MATCHED")
+    print("9 import precedence cases passed")
+
+
+def test_fixed_labels():
+    base = dict(mediaKey="key", path="/a.mp4", name="a.mp4", size=1, dateModified=2)
+    valid = dict(base, primaryLabel="UNKNOWN", labels=[{"id": "TRAVEL"}],
+                 visualAnalysis={"tags": [{"id": "WHITE_HAIR"}, {"id": "TRAVEL"}, {"id": "GAME_HUD"}]})
+    result = {"schemaVersion": 1, "results": [valid]}
+    assert preview([base], result)["counts"] == {"MATCHED": 1}
+    invalid = [{"primaryLabel": value} for value in (None, "invalid", [], "travel")]
+    invalid.extend([{"visualAnalysis": None}, {"visualAnalysis": {"status": 42}}])
+    for labels in (None, {}, ["TRAVEL"], [{}], [{"id": []}], [{"id": "UNSUPPORTED"}], [{"id": "HD"}] * 2):
+        invalid.extend([{"labels": labels}, {"visualAnalysis": {"tags": labels, "status": "NO_FRAMES"}}])
+    for patch in invalid:
+        try:
+            preview([], dict(result, results=[valid, {**valid, **patch}]))
+        except ValueError as error:
+            assert "results[1]" in str(error), error
+        else:
+            raise AssertionError(f"invalid fixed label accepted: {patch}")
+    print(f"{1 + len(invalid)} fixed label cases passed")
+
+
+def test_cli_requires_labels():
+    from io import StringIO
+    from unittest.mock import patch
+    from tools.preview_video_classification_import import main
+
+    base = dict(mediaKey="key", path="/a.mp4", name="a.mp4", size=1, dateModified=2)
+    report = {"schemaVersion": 1, "results": [base]}
+    assert preview([base], report)["counts"] == {"MATCHED": 1}
+    with patch("sys.argv", ["preview", "current.json", "result.json"]), patch(
+        "tools.preview_video_classification_import.read_json", side_effect=[[base], report]
+    ), patch("sys.stderr", new_callable=StringIO) as error:
+        try:
+            main()
+        except SystemExit as exit_status:
+            assert exit_status.code == 2 and "results[0].labels" in error.getvalue()
+        else:
+            raise AssertionError("CLI accepted missing labels")
+    report["results"] = [dict(base, labels=[])]
+    assert preview([base], report, require_labels=True)["counts"] == {"MATCHED": 1}
+    print("3 label compatibility cases passed")
+
+
 def test_json_input():
     for data in (b'{"size":1,"size":2}', b'{"size":NaN}', b'[' * 5000 + b']' * 5000,
                  b' ' * (MAX_JSON_BYTES + 1)):
@@ -59,4 +130,7 @@ def test_json_input():
 
 if __name__ == "__main__":
     run()
+    test_import_precedence()
+    test_fixed_labels()
+    test_cli_requires_labels()
     test_json_input()

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "results": [
+    {"mediaKey":"content://media/1","name":"clip1.mp4","path":"/Movies/clip1.mp4","size":200,"dateModified":100,"labels":[{"id":"VERTICAL"}],"visualAnalysis":{"status":"ANALYZED","tags":[{"id":"GAME_HUD"}]}},
+    {"mediaKey":"content://media/2","name":"clip2.mp4","path":"/Movies/clip2.mp4","size":200,"dateModified":100,"labels":[{"id":"UNKNOWN"}],"visualAnalysis":{"status":"NO_FRAMES","sampledFrames":0,"tags":[]}},
+    {"mediaKey":"content://media/old","name":"clip3.mp4","path":"/Movies/clip3.mp4","size":200,"dateModified":100,"labels":[]},
+    {"mediaKey":"content://media/old","name":"clip4.mp4","path":"/Movies/clip4.mp4","size":200,"dateModified":100,"labels":[]}
+  ]
+}

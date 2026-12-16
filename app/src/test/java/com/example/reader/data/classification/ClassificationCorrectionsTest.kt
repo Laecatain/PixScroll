@@ -152,6 +152,29 @@ class ClassificationCorrectionsTest {
         assertFalse(repo.splitPersonGroup(group, setOf(rotated.identity()!!, b.identity()!!)))
     }
 
+    @Test fun `shared desktop fixture updates only valid rows and preserves multi-person corrections`() = runBlocking {
+        val inventory = (1..4).map(::video)
+        val repo = repository()
+        val second = inventory[1].identity()!!
+        val twoGroups = row(inventory[1], FIRST).replace("\"$FIRST\"", "\"$FIRST\",\"$SECOND\"")
+        repo.import(report(twoGroups, scoped = true), inventory)
+        assertTrue(repo.removePersonGroup(second, repo.groups(second).single { it.localId == FIRST }))
+        val remaining = repo.groups(second).single()
+        assertEquals(SECOND, remaining.localId)
+        val preview = checkNotNull(ClassificationCorrectionsTest::class.java.getResourceAsStream("/classification/interop-v1.json")).use {
+            repo.previewRows(it, inventory)
+        }
+        assertEquals(1, preview.matchedCount)
+        assertEquals(1, preview.skippedCount)
+        assertEquals(2, preview.duplicateCount)
+        assertTrue(repo.applyRows(preview, inventory))
+        val reopened = repository().also { it.load() }
+        assertEquals(setOf(remaining), reopened.groups(second))
+        assertEquals(2, reopened.state.value.classifications.size)
+        assertEquals(setOf(ClassificationLabel.VERTICAL, ClassificationLabel.GAME_HUD),
+            reopened.state.value.classificationFor(inventory.first().identity()!!)!!.labels)
+    }
+
     @Test fun `original schema version one snapshot remains readable`() = runBlocking {
         file.writeText("""{"schemaVersion":1,"classifications":[{"mediaKey":"content://media/1","name":"clip1.mp4",
             "path":"/Movies/clip1.mp4","size":200,"dateModified":100,"labels":["STAGE"],"personGroups":[]}],

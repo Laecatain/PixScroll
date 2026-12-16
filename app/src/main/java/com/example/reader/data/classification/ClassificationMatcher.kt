@@ -1,6 +1,6 @@
 package com.example.reader.data.classification
 
-internal enum class ImportStatus { MATCHED, UNMATCHED, CONFLICT, DUPLICATE }
+internal enum class ImportStatus { MATCHED, UNMATCHED, CONFLICT, DUPLICATE, SKIPPED }
 
 internal data class ImportPlan(
     val matched: Map<String, VideoClassification>,
@@ -9,6 +9,7 @@ internal data class ImportPlan(
     val unmatchedCount: Int = statuses.count { it == ImportStatus.UNMATCHED }
     val conflictCount: Int = statuses.count { it == ImportStatus.CONFLICT }
     val duplicateCount: Int = statuses.count { it == ImportStatus.DUPLICATE }
+    val skippedCount: Int = statuses.count { it == ImportStatus.SKIPPED }
 }
 
 internal class InventoryIndex(inventory: List<InventoryRow>) {
@@ -51,6 +52,11 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
             statuses += ImportStatus.DUPLICATE
             continue
         }
+        // Keep failed rows in duplicate detection, but never replace a video with an empty analysis.
+        if (row.noFrames) {
+            statuses += ImportStatus.SKIPPED
+            continue
+        }
         statuses += when (resolution) {
             is InventoryIndex.Match.Found -> {
                 val scope = report.personScope
@@ -69,10 +75,14 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
 internal fun <T : Any> rekeyCorrections(
     corrections: Map<VideoIdentity, T>,
     index: InventoryIndex,
+    matched: Map<String, VideoClassification>? = null,
 ): Map<VideoIdentity, T> {
     val candidates = corrections.keys.mapNotNull { previous ->
         val match = index.resolve(previous.mediaKey, previous.stamp) as? InventoryIndex.Match.Found
-        match?.let { previous to it.identity }
+            ?: return@mapNotNull null
+        val target = match.identity
+        if (matched != null && matched[target.mediaKey]?.identity != target) return@mapNotNull null
+        previous to target
     }
     val byTarget = candidates.groupBy { it.second }
     val updated = corrections.toMutableMap()

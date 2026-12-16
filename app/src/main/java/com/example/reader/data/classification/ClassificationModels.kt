@@ -112,6 +112,7 @@ class ClassificationImportPreview internal constructor(
     val unmatchedCount: Int get() = plan.unmatchedCount
     val conflictCount: Int get() = plan.conflictCount
     val duplicateCount: Int get() = plan.duplicateCount
+    val skippedCount: Int get() = plan.skippedCount
 }
 
 class ClassificationFormatException internal constructor(message: String) : IllegalArgumentException(message)
@@ -126,14 +127,25 @@ internal data class VideoStamp(val name: String, val path: String, val size: Lon
 }
 
 internal data class VideoIdentity(val mediaKey: String, val stamp: VideoStamp)
-internal data class InventoryRow(val mediaKey: String?, val stamp: VideoStamp, val isVideo: Boolean) {
+internal data class InventoryRow(
+    val mediaKey: String?,
+    val stamp: VideoStamp,
+    val isVideo: Boolean,
+    val width: Int = 0,
+    val height: Int = 0,
+) {
     fun identity(): VideoIdentity? = mediaKey?.takeIf { it.isNotBlank() && it.length <= 8192 && '\u0000' !in it }
         ?.takeIf { isVideo && stamp.isVerifiable() }?.let { VideoIdentity(it, stamp) }
 }
 
-internal fun MediaItem.inventoryRow() = InventoryRow(
-    uri?.toString(), VideoStamp(name, folderPath, size, dateModified), isVideo,
-)
+internal fun MediaItem.inventoryRow(): InventoryRow {
+    val swap = orientation == 90 || orientation == 270
+    return InventoryRow(
+        uri?.toString(), VideoStamp(name, folderPath, size, dateModified), isVideo,
+        width = if (swap) height else width,
+        height = if (swap) width else height,
+    )
+}
 internal fun MediaItem.videoIdentity(): VideoIdentity? = inventoryRow().identity()
 
 internal data class ReportRow(
@@ -142,5 +154,6 @@ internal data class ReportRow(
     val labels: Set<ClassificationLabel>,
     val groupIds: Set<String>,
     val openTags: Set<OpenTag> = emptySet(),
+    val noFrames: Boolean = false,
 )
 internal data class ClassificationReport(val personScope: UUID?, val rows: List<ReportRow>)
