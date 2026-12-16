@@ -5,6 +5,8 @@ internal enum class ImportStatus { MATCHED, UNMATCHED, CONFLICT, DUPLICATE, SKIP
 internal data class ImportPlan(
     val matched: Map<String, VideoClassification>,
     val statuses: List<ImportStatus>,
+    val visualUpdates: Map<String, VisualUpdate> = emptyMap(),
+    val contentChecks: Map<VideoIdentity, String> = emptyMap(),
 ) {
     val unmatchedCount: Int = statuses.count { it == ImportStatus.UNMATCHED }
     val conflictCount: Int = statuses.count { it == ImportStatus.CONFLICT }
@@ -43,6 +45,8 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
     val targetCounts = resolutions.filterIsInstance<InventoryIndex.Match.Found>()
         .groupingBy { it.identity }.eachCount()
     val matched = linkedMapOf<String, VideoClassification>()
+    val visualUpdates = mutableMapOf<String, VisualUpdate>()
+    val contentChecks = linkedMapOf<VideoIdentity, String>()
     val statuses = ArrayList<ImportStatus>(report.rows.size)
     for ((i, row) in report.rows.withIndex()) {
         val resolution = resolutions[i]
@@ -59,6 +63,8 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
         }
         statuses += when (resolution) {
             is InventoryIndex.Match.Found -> {
+                visualUpdates[resolution.identity.mediaKey] = row.visualUpdate
+                row.phoneSha256?.let { contentChecks[resolution.identity] = it }
                 val scope = report.personScope
                 val groups = if (scope == null) emptySet() else immutableSet(row.groupIds.map { PersonGroup(scope, it) })
                 matched[resolution.identity.mediaKey] = VideoClassification(resolution.identity, row.labels, groups, row.openTags)
@@ -68,7 +74,7 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
             InventoryIndex.Match.Unmatched -> ImportStatus.UNMATCHED
         }
     }
-    return ImportPlan(matched, statuses)
+    return ImportPlan(matched, statuses, visualUpdates, contentChecks)
 }
 
 /** Re-key corrections only when there is a single proven current target and a single original owner. */

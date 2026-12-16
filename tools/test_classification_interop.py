@@ -12,6 +12,11 @@ class ClassificationInteropTest(TestCase):
         videos = [dict(mediaKey=f'content://media/{i}', name=f'clip{i}.mp4',
                        path=f'/Movies/clip{i}.mp4', size=200, dateModified=100)
                   for i in range(1, 5)]
-        result = preview(videos, read_json(fixture))
+        result = preview(videos, read_json(fixture), require_labels=True)
+        bound = read_json(fixture.with_name('interop-digest-v1.json'))
+        videos[0]['sha256'] = 'ab' * 32
+        self.assertEqual({'MATCHED': 1}, preview(videos, bound, require_labels=True)['counts'])
+        videos[0]['sha256'] = 'cd' * 32
+        self.assertEqual({'DIGEST_MISMATCH': 1}, preview(videos, bound, require_labels=True)['counts'])
         self.assertEqual(['MATCHED', 'SKIPPED_NO_FRAMES', 'DUPLICATE_RESULT', 'DUPLICATE_RESULT'],
                          [row['status'] for row in result['records']])

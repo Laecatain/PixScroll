@@ -24,11 +24,11 @@ private class LimitedInput(input: InputStream) : FilterInputStream(input) {
         }
 }
 
-private class LimitedOutput(output: OutputStream) : FilterOutputStream(output) {
+private class LimitedOutput(output: OutputStream, private val overflow: () -> Nothing) : FilterOutputStream(output) {
     private var remaining = MAX_BYTES
     override fun write(value: Int) { reserve(1); out.write(value) }
     override fun write(bytes: ByteArray, offset: Int, length: Int) { reserve(length); out.write(bytes, offset, length) }
-    private fun reserve(length: Int) { remaining -= length; if (remaining < 0) tooLarge() }
+    private fun reserve(length: Int) { remaining -= length; if (remaining < 0) overflow() }
 }
 
 private fun tooLarge(): Nothing = invalidClassification("Classification JSON exceeds 32 MiB")
@@ -183,8 +183,8 @@ private fun validUtf16(value: String): Boolean {
     return true
 }
 
-internal fun jsonWriter(output: OutputStream): Writer =
-    OutputStreamWriter(LimitedOutput(output), Charsets.UTF_8.newEncoder()).buffered()
+internal fun jsonWriter(output: OutputStream, overflow: () -> Nothing = ::tooLarge): Writer =
+    OutputStreamWriter(LimitedOutput(output, overflow), Charsets.UTF_8.newEncoder()).buffered()
 
 internal fun Writer.jsonString(value: String) {
     write('"'.code)

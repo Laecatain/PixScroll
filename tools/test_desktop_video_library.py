@@ -51,7 +51,7 @@ class DesktopLibraryTest(unittest.TestCase):
         self.assertEqual(incremental(work(b'ab'), prior, config, fake_analyzer), initial)
         incremental(work(b'ba'), prior, config, fake_analyzer)
         incremental(work(b'ab'), prior, {'digest': 'model-b', 'frames': 3}, fake_analyzer)
-        self.assertEqual(calls, [1, 0, 1, 1])
+        self.assertEqual(calls, [1, 1, 1])  # Reused rows no longer invoke the analyzer at all.
 
 
 if __name__ == '__main__':

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "results": [{
+    "mediaKey":"content://media/1", "name":"clip1.mp4", "path":"/Movies/clip1.mp4", "size":200, "dateModified":100,
+    "phoneSha256":"abababababababababababababababababababababababababababababababab",
+    "desktopSha256":"abababababababababababababababababababababababababababababababab",
+    "labels":[], "visualAnalysis":{"status":"ANALYZED","tags":[{"id":"GAME_HUD"}]}
+  }]
+}

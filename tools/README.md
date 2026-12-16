@@ -30,7 +30,7 @@ python -B -m tools.test_preview_video_classification_import
 
 准备桌面 Python（安装 `opencv-python-headless`）、已安装的本地 Ollama 视觉模型，以及你主动选取的一小批本地视频。按 [Ollama 的本地模式说明](https://docs.ollama.com/faq.md#how-do-i-disable-ollama-cloud-features) 关闭云功能并重启服务，再运行。脚本只连接 `127.0.0.1`，拒绝云模型及本地列表中标记为远程的模型，不下载模型。请使用自己控制的本地服务和可信媒体文件，并关闭 Ollama 的请求正文调试日志（例如取消 `OLLAMA_DEBUG_LOG_REQUESTS`）；脚本无法强制本地服务不记录请求或不转发。
 
-复制 [视觉清单样例](sample_visual_manifest.json) 并调整 `desktopFile`（所选目录内的相对路径）。`path`、`name`、`mediaKey`、`size`、`dateModified` 仍是手机原始记录；仅做桌面浏览时可省略匹配元数据，缺少匹配字段的报告不能通过导入预检。脚本不遍历整个媒体库，单批最多 50 条。请确保 `desktopFile` 指向手机视频的正确副本：未提供可信 SHA-256 时只核对文件大小，误选同大小的文件仍可能附上错误标签，导入预检也无法发现。提供摘要时桌面分析会重新核对，仍应使用分析期间不变的副本。
+复制 [视觉清单样例](sample_visual_manifest.json) 并调整 `desktopFile`（所选目录内的相对路径）。`path`、`name`、`mediaKey`、`size`、`dateModified` 仍是手机原始记录；仅做桌面浏览时可省略匹配元数据，缺少匹配字段的报告不能通过导入预检。脚本不遍历整个媒体库，单批最多 50 条。请确保 `desktopFile` 指向手机视频的正确副本。老清单或手填清单若没有摘要，只能初步核对文件大小；首次选错同大小副本时，后续计算的桌面摘要无法证明手机内容。所有视觉模式在分析前后校验内容，使用稳定副本；不修改原有规则命令和报告。
 
 ```powershell
 python -B -m tools.analyze_video_visuals manifest.json D:\Videos visual-result.json --model 本机模型完整名称
@@ -109,6 +109,14 @@ python -B -m tools.associate_video_copies pixscroll-videos.json D:\Videos --batc
 
 预览只列候选，不修改输入。`--accept` 可重复，左边是预览里从 0 开始的原清单行号。普通手机清单没有内容摘要，同名同大小也需要明确确认；如果清单已有可信 SHA-256，唯一内容匹配才自动关联。重复认领同一副本标为冲突。将 `linked.json` 用作桌面分析输入；只扫描指定目录的直接视频文件，不做 USB 自动同步。
 
+新关联清单总是写 `desktopSha256`（批准时桌面文件的完整 SHA-256），不会用它填补手机 `sha256`。后续固定、自适应、人物、增量和队列分析均会复核；摘要冲突不送入模型。视觉报告总是带实际 `desktopSha256`，仅当原清单有 `sha256` 时另传 `phoneSha256`，两个字段必须一致。报告自称的手机摘要不能作为可信依据：桌面预检以独立提供的当前手机清单为准；新版 Android 对成对摘要的匹配项经显式确认后复核设备视频，旧报告缺少 `phoneSha256` 时不会因此自动读视频。手动绑定只保护批准后不被换片，不能说明初次选择正确。
+
+同一输入跨 50 条边界也检查重复：重复媒体键、原路径/大小/修改时间组合、其他批次按摘要或弱条件也能认领的文件，保守标为 `CONFLICT`，不写入关联结果。独立输入之间不保存隐式账本；可对同一根目录的多份既有可信 linked 清单显式复验（合计最多 5 万条），校验同一实体文件、媒体键、原始指纹重复与内容摘要。复验只读，必须提供所有要比较的文件；不跨电脑跟踪，不禁止两个不同文件拥有相同内容。
+
+```powershell
+python -B -m tools.associate_video_copies linked-1.json D:\Videos --verify-linked linked-2.json linked-3.json
+```
+
 ## Android 手动导入
 
 打开图库顶部的「视频标签」，导出清单。只包含可核对文件信息的可见、已索引视频，不含视频内容；系统文件选择器可选本地位置，请避免云同步目录。把需分析的条目分批（每批最多 50 条），用下方命令批量预览及确认桌面副本（也可手动填写 `desktopFile`），保留手机元数据不动。对电脑分析结果使用「预检结果」，核对匹配/冲突数后确认保存。可按文件名、多个标签和一个匿名人物组筛选，也可排除或恢复某个视频的标签。仅更新画面/规则标签的导入不会清除同一已验证视频的旧人物组；同一人物报告原样导入可重复，不同文件不会因组号相同而合并。分类与纠正记录保存在应用私有、排除系统备份的位置；可手动清除标签、人物关联与纠正记录，不影响视频。
@@ -119,7 +127,11 @@ python -B -m tools.associate_video_copies pixscroll-videos.json D:\Videos --batc
 
 ## 桌面导入预检（只读）
 
-同一来源键重复出现或多行指向同一目标时，相关行均按 `DUPLICATE_RESULT` 排除。其余 `visualAnalysis.status = NO_FRAMES` 的行按 `SKIPPED_NO_FRAMES` 跳过整条，不以空画面覆盖原结果；报告中的其他有效行仍可导入。`LIMITED_SAMPLE` 和没有视觉字段的旧规则报告仍按原逻辑处理。
+同一来源键重复出现或多行指向同一目标时，相关行均按 `DUPLICATE_RESULT` 排除。其余 `visualAnalysis.status = NO_FRAMES` 的行按 `SKIPPED_NO_FRAMES` 跳过整条，不以空画面覆盖原结果；报告中的其他有效行仍可导入。Android 仍使用 v1：纯规则或 `LIMITED_SAMPLE` 重导时更新规则，但若旧记录含可识别的视觉标签或候选，则保留旧视觉结果；部分采样保留已有非空人物组，首次部分采样可导入。完整分析可替换原自动视觉结果。
+
+桌面命令会验证固定标签、开放候选（最多 8 个，支持帧 1–256）、人物作用域 UUID、候选组格式及重复（最多 64 组）。与手机一致，开放候选中的重名由手机规范化合并，部分不合规名称会被手机过滤。匹配到的当前手机清单 `sha256` 与报告 `desktopSha256` 不同时，标记 `DIGEST_MISMATCH`，不计匹配；重复优先。没有独立手机摘要时，`MATCHED` 仅表示元数据匹配。预检不代替手机当前内容及本机存档容量检查。
+
+离线合成回归：`python -B -m unittest tools.test_video_binding tools.test_associate_video_copies tools.test_video_queue_cli`。
 
 使用最新清单和桌面结果做匹配预检。`path`（或 PixScroll 的 `folderPath`）须为以 `/` 开头的 Android 完整文件路径，末段须与 `name` 完全一致，不接受目录、点路径段或互相矛盾的路径字段。`size` 是字节数，`dateModified` 两边使用同一时间口径和单位；匹配需要两者均为正整数。`mediaKey` 和 `uri` 是同一标识的别名，若同时提供须一致。唯一媒体键命中后仍校验路径、大小和时间；媒体键未命中时，仅接受三项同时匹配且候选唯一的结果。不会仅凭文件名匹配。报告会区分未找到、歧义、记录过期或无法验证，以及多条结果指向同一媒体。重命名或移动不尝试自动恢复；相同路径、大小、时间的文件替换也无法可靠识别。本地预检通过不代表已经写入手机。
 

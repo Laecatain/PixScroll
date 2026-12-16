@@ -17,8 +17,9 @@ class AssociateTest(TestCase):
         out, preview = associate(self.manifest, self.root, files, {})
         self.assertEqual(out['videos'], [])
         self.assertEqual(preview['records'][0]['status'], 'REVIEW')
-        out, _ = associate(self.manifest, self.root, files, {0: 'clip.mp4'})
-        self.assertEqual(out['videos'], [{**self.row, 'desktopFile': 'clip.mp4'}])
+        with patch('tools.associate_video_copies.desktop_digest', return_value='b' * 64):
+            out, _ = associate(self.manifest, self.root, files, {0: 'clip.mp4'})
+        self.assertEqual(out['videos'], [{**self.row, 'desktopFile': 'clip.mp4', 'desktopSha256': 'b' * 64}])
 
     def test_verified_renamed_copy(self):
         self.row['sha256'] = 'a' * 64
@@ -43,7 +44,7 @@ class AssociateTest(TestCase):
             (root / 'reject.mp4').write_bytes(data)
             files = scan(root)
             out, _ = associate(self.manifest, root, files, {})
-            self.assertEqual(out['videos'], [{**self.row, 'desktopFile': copy.name}])
+            self.assertEqual(out['videos'], [{**self.row, 'desktopFile': copy.name, 'desktopSha256': desktop_digest(copy)}])
             self.manifest['videos'].append({**self.row, 'mediaKey': 'other', 'path': '/Other/clip.mp4'})
             with patch('tools.associate_video_copies.quick_digest', wraps=quick_digest) as quick, \
                     patch('tools.associate_video_copies.desktop_digest', wraps=desktop_digest) as full:
@@ -64,7 +65,7 @@ class AssociateTest(TestCase):
             self.assertFalse(out['videos'])
             self.assertEqual(report['records'][0]['status'], 'REVIEW')
             out, _ = associate(self.manifest, root, files, {0: copy.name})
-            self.assertEqual(out['videos'], [{**self.row, 'desktopFile': copy.name}])
+            self.assertEqual(out['videos'], [{**self.row, 'desktopFile': copy.name, 'desktopSha256': desktop_digest(copy)}])
             self.row['sha256'] = self.row['quickSha256']
             with patch('tools.associate_video_copies.desktop_digest', wraps=desktop_digest) as full:
                 out, _ = associate(self.manifest, root, files, {})

@@ -36,19 +36,27 @@ internal class ClassificationStorage(private val file: File) {
     }
 }
 
+/** Run the real v1 writer, including UTF-8 encoding and escaping, without copying or persisting its bytes. */
+internal fun checkClassificationCapacity(state: ClassificationState) {
+    writeState(object : OutputStream() {
+        override fun write(value: Int) = Unit
+        override fun write(bytes: ByteArray, offset: Int, length: Int) = Unit
+    }, state)
+}
+
 private fun writeState(output: OutputStream, state: ClassificationState) {
     if (listOf(state.classifications, state.corrections, state.personCorrections, state.openLabelDecisions)
         .any { it.size > MAX_ROWS }
     ) {
-        invalidClassification("Saved classification data exceeds 50,000 entries")
+        throw ClassificationCapacityException(ClassificationLimit.ROWS)
     }
     // Match the streaming reader's object budget so every successful save is reloadable.
     val objectCount = 1L + state.corrections.size +
         state.classifications.values.sumOf { 1L + it.personGroups.size + it.openTags.size } +
         state.personCorrections.values.sumOf { 1L + it.size } +
         state.openLabelDecisions.values.sumOf { 1L + it.size }
-    if (objectCount > MAX_JSON_OBJECTS) invalidClassification("Too many saved classification objects")
-    val writer = jsonWriter(output)
+    if (objectCount > MAX_JSON_OBJECTS) throw ClassificationCapacityException(ClassificationLimit.OBJECTS)
+    val writer = jsonWriter(output) { throw ClassificationCapacityException(ClassificationLimit.BYTES) }
     writer.write("{\"schemaVersion\":1,\"classifications\":")
     writer.jsonArray(state.classifications.values) { classification ->
         write('{'.code)

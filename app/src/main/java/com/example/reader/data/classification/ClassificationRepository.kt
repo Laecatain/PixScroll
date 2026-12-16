@@ -3,6 +3,8 @@ package com.example.reader.data.classification
 import android.content.Context
 import com.example.reader.data.model.MediaItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,7 +23,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
     val state: StateFlow<ClassificationState> = mutableState.asStateFlow()
     private val mutex = Mutex()
     private val previewOwner = Any()
-    private var loaded = false
+    @Volatile private var loaded = false
 
     /** Use one repository instance per process. Explicit load is idempotent; writes also load first. */
     suspend fun load() = withContext(Dispatchers.IO) { mutex.withLock { loadLocked() } }
@@ -52,8 +54,19 @@ class ClassificationRepository internal constructor(private val storage: Classif
         withContext(Dispatchers.IO) { previewRows(input, inventory.map(MediaItem::inventoryRow)) }
 
     /** Supply a fresh inventory; a changed preview must be shown to the user again. */
-    suspend fun applyImport(preview: ClassificationImportPreview, inventory: List<MediaItem>): Boolean =
-        withContext(Dispatchers.IO) { applyRows(preview, inventory.map(MediaItem::inventoryRow)) }
+    suspend fun applyImport(
+        preview: ClassificationImportPreview,
+        inventory: List<MediaItem>,
+        refreshAfterVerification: (suspend () -> List<MediaItem>)? = null,
+    ): Boolean {
+        if (preview.owner !== previewOwner || preview.matchedCount == 0) return false
+        preview.capacityLimit?.let { throw ClassificationCapacityException(it) }
+        val latest = if (preview.contentChecks().isNotEmpty()) {
+            withContext(Dispatchers.IO) { verifyImportContent(preview, inventory) }
+            refreshAfterVerification?.invoke() ?: inventory
+        } else inventory
+        return withContext(Dispatchers.IO) { commitRows(preview, latest.map(MediaItem::inventoryRow)) }
+    }
 
     suspend fun setLabelExcluded(item: MediaItem, label: ClassificationLabel, excluded: Boolean) {
         val identity = item.videoIdentity() ?: return
@@ -145,7 +158,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
             val pending = if (acceptedOnly) null else current.pendingOpenLabelsFor(identity)
                 .firstOrNull { openLabelKey(it) == key }
             val edits = if (pending != null) {
-                if (prior.size >= MAX_OPEN_LABEL_DECISIONS) return@editState null
+                if (prior.size >= MAX_OPEN_LABEL_DECISIONS) throw ClassificationCapacityException(ClassificationLimit.DECISIONS)
                 prior + OpenLabelDecision(pending, normalized)
             } else {
                 val existing = prior.filter { it.acceptedName?.let(::openLabelKey) == key }
@@ -188,41 +201,77 @@ class ClassificationRepository internal constructor(private val storage: Classif
             val bytes = java.nio.ByteBuffer.wrap(digest.digest())
             parsed.copy(personScope = java.util.UUID(bytes.long, bytes.long))
         }
-        return ClassificationImportPreview(previewOwner, report, planImport(report, InventoryIndex(inventory)))
+        val index = InventoryIndex(inventory)
+        val plan = planImport(report, index)
+        if (plan.matched.isEmpty()) return ClassificationImportPreview(previewOwner, report, plan)
+        // Read a cold snapshot without publishing it. Confirmation always recomputes under the write lock.
+        val current = if (loaded) state.value else storage.load()
+        val merged = merge(current, report, plan, index)
+        val limit = try {
+            checkClassificationCapacity(merged.state)
+            null
+        } catch (e: ClassificationCapacityException) { e.limit }
+        return ClassificationImportPreview(previewOwner, report, plan, merged.protectedCount, limit)
     }
 
+    /** Metadata-only callers have no authority to bypass content verification. */
     internal suspend fun applyRows(preview: ClassificationImportPreview, inventory: List<InventoryRow>): Boolean =
+        preview.contentChecks().isEmpty() && commitRows(preview, inventory)
+
+    private suspend fun commitRows(preview: ClassificationImportPreview, inventory: List<InventoryRow>): Boolean =
         withContext(Dispatchers.IO) {
             if (preview.owner !== previewOwner || preview.matchedCount == 0) return@withContext false
+            preview.capacityLimit?.let { throw ClassificationCapacityException(it) }
             val index = InventoryIndex(inventory)
             val currentPlan = planImport(preview.report, index)
             if (currentPlan != preview.plan) return@withContext false
             mutex.withLock {
                 loadLocked()
-                val current = state.value
-                val priorByTarget = current.classifications.values.mapNotNull { prior ->
-                    val target = (index.resolve(prior.identity.mediaKey, prior.identity.stamp) as? InventoryIndex.Match.Found)
-                        ?.identity ?: return@mapNotNull null
-                    if (target == currentPlan.matched[target.mediaKey]?.identity) target to prior else null
-                }.groupBy({ it.first }, { it.second })
-                val retiredKeys = hashSetOf<String>()
-                val retainedGroups = currentPlan.matched.mapValues { (key, next) ->
-                    val prior = current.classifications[key]?.takeIf { it.identity == next.identity }
-                        ?: priorByTarget[next.identity]?.singleOrNull()
-                    if (prior != null && prior.identity.mediaKey != key) retiredKeys += prior.identity.mediaKey
-                    if (preview.report.personScope == null && prior != null) next.copy(personGroups = prior.personGroups)
-                    else next
-                }
-                updateLocked(current.updated(
-                    classifications = current.classifications - retiredKeys + retainedGroups,
-                    // Never migrate a skipped video's edits independently of its classification.
-                    corrections = rekeyCorrections(current.corrections, index, currentPlan.matched),
-                    personCorrections = rekeyCorrections(current.personCorrections, index, currentPlan.matched),
-                    openLabelDecisions = rekeyCorrections(current.openLabelDecisions, index, currentPlan.matched),
-                ))
+                val merged = merge(state.value, preview.report, currentPlan, index)
+                checkClassificationCapacity(merged.state)
+                currentCoroutineContext().ensureActive()
+                updateLocked(merged.state)
             }
             true
         }
+
+    private data class Merge(val state: ClassificationState, val protectedCount: Int)
+
+    private fun merge(
+        current: ClassificationState, report: ClassificationReport, plan: ImportPlan, index: InventoryIndex,
+    ): Merge {
+        val priorByTarget = current.classifications.values.mapNotNull { prior ->
+            val target = (index.resolve(prior.identity.mediaKey, prior.identity.stamp) as? InventoryIndex.Match.Found)
+                ?.identity ?: return@mapNotNull null
+            if (target == plan.matched[target.mediaKey]?.identity) target to prior else null
+        }.groupBy({ it.first }, { it.second })
+        val retiredKeys = hashSetOf<String>()
+        var protectedCount = 0
+        val updates = plan.matched.mapValues { (key, next) ->
+            val prior = current.classifications[key]?.takeIf { it.identity == next.identity }
+                ?: priorByTarget[next.identity]?.singleOrNull() ?: return@mapValues next
+            if (prior.identity.mediaKey != key) retiredKeys += prior.identity.mediaKey
+            val mode = plan.visualUpdates.getValue(key)
+            val protectGroups = mode == VisualUpdate.PARTIAL && prior.personGroups.isNotEmpty()
+            val groups = if (report.personScope == null || protectGroups) prior.personGroups else next.personGroups
+            // v1 does not persist provenance or frame quality. Only the independent visual IDs
+            // and open candidates prove a prior visual result. Treat that result conservatively.
+            val protectVisual = mode != VisualUpdate.REPLACE &&
+                (prior.openTags.isNotEmpty() || prior.labels.any { it.isVisual })
+            if (protectVisual || protectGroups) protectedCount++
+            if (protectVisual) next.copy(
+                labels = immutableSet(next.labels.filterNot { it.isVisual } + prior.labels.filter { it.isVisual }),
+                openTags = prior.openTags,
+                personGroups = groups,
+            ) else next.copy(personGroups = groups)
+        }
+        return Merge(current.updated(
+            classifications = current.classifications - retiredKeys + updates,
+            corrections = rekeyCorrections(current.corrections, index, plan.matched),
+            personCorrections = rekeyCorrections(current.personCorrections, index, plan.matched),
+            openLabelDecisions = rekeyCorrections(current.openLabelDecisions, index, plan.matched),
+        ), protectedCount)
+    }
 
     internal suspend fun setExcluded(identity: VideoIdentity, label: ClassificationLabel, excluded: Boolean) =
         withContext(Dispatchers.IO) {

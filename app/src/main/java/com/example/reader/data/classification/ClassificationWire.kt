@@ -60,15 +60,19 @@ private fun ClassificationJson.reportRow(): ReportRow {
     var visualLabels = emptySet<ClassificationLabel>()
     var openTags = emptySet<OpenTag>()
     var groupIds = emptySet<String>()
-    var noFrames = false
+    var visualStatus: String? = null
+    var desktopSha256: String? = null
+    var phoneSha256: String? = null
     obj { field ->
         when {
             identity.read(this, field) -> Unit
             field == "labels" -> labels = labelObjects()
+            field == "desktopSha256" -> desktopSha256 = reportSha256(string(64))
+            field == "phoneSha256" -> phoneSha256 = reportSha256(string(64))
             field == "primaryLabel" -> ClassificationLabel.fromId(string(64))
             field == "visualAnalysis" -> obj { member ->
                 when (member) {
-                    "status" -> noFrames = optionalString() == "NO_FRAMES"
+                    "status" -> visualStatus = optionalString()
                     "tags" -> visualLabels = labelObjects()
                     "openTags" -> openTags = readOpenTags()
                     else -> skip()
@@ -78,9 +82,19 @@ private fun ClassificationJson.reportRow(): ReportRow {
             else -> skip()
         }
     }
+    checkReportDigests(phoneSha256, desktopSha256)
+    // Legacy v1 reports may carry real visual evidence without a status. An empty
+    // or unknown-status analysis is not evidence that a previous suggestion was wrong.
+    val update = when {
+        visualStatus == "ANALYZED" -> VisualUpdate.REPLACE
+        visualStatus != null -> VisualUpdate.PARTIAL
+        visualLabels.isNotEmpty() || openTags.isNotEmpty() -> VisualUpdate.REPLACE
+        else -> VisualUpdate.ABSENT
+    }
     return ReportRow(identity.key(), identity.stamp(), immutableSet(
         (labels ?: invalidClassification("Missing classification labels")) + visualLabels,
-    ), groupIds, openTags, noFrames)
+    ), groupIds, openTags, noFrames = visualStatus == "NO_FRAMES", visualUpdate = update,
+        desktopSha256 = desktopSha256, phoneSha256 = phoneSha256)
 }
 
 internal fun ClassificationJson.readOpenTags(): Set<OpenTag> {

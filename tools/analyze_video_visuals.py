@@ -9,12 +9,12 @@ from uuid import uuid4
 if __package__:
     from .adaptive_frames import adaptive_frames
     from .classify_video_manifest import CLASSIFIER_VERSION, classify
-    from .video_manifest_io import MAX_JSON_BYTES, read_json, validate_rows
+    from .video_manifest_io import MAX_JSON_BYTES, digest_field, read_json, validate_rows
     from .visual_video_tags import LocalVisualTagger, CORE_TAGS as TAGS, open_name, sample_frames
 else:
     from adaptive_frames import adaptive_frames
     from classify_video_manifest import CLASSIFIER_VERSION, classify
-    from video_manifest_io import MAX_JSON_BYTES, read_json, validate_rows
+    from video_manifest_io import MAX_JSON_BYTES, digest_field, read_json, validate_rows
     from visual_video_tags import LocalVisualTagger, CORE_TAGS as TAGS, open_name, sample_frames
 
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".3gp", ".flv", ".wmv", ".mpg", ".mpeg"}
@@ -49,27 +49,34 @@ def plan(videos, root, *, defer_digest=False, claimed_files=None):
             seen_files.add(file_key)
             if result["size"] and stat.st_size != result["size"]:
                 raise ValueError("desktop copy size differs from the manifest")
-            expected = video.get('sha256')
-            if expected is not None and (not isinstance(expected, str) or len(expected) != 64 or
-                                         any(c not in '0123456789abcdefABCDEF' for c in expected) or
-                                         (not defer_digest and desktop_digest(path) != expected.lower())):
-                raise ValueError('desktop copy differs from the manifest SHA-256')
-            if expected is not None:
-                result['_expectedDesktopSha256'] = expected.lower()
+            phone = digest_field(video, 'sha256')
+            bound = digest_field(video, 'desktopSha256')
+            if phone and bound and phone != bound:
+                raise ValueError('conflicting phone and desktop SHA-256')
+            if phone:
+                result['phoneSha256'] = phone
+            expected = phone or bound
+            if expected:
+                if not defer_digest and desktop_digest(path) != expected:
+                    raise ValueError('desktop copy differs from the manifest SHA-256')
+                result['_expectedDesktopSha256'] = expected
             work.append((path, result))
         except (ValueError, OSError, RuntimeError) as exc:
             raise ValueError(f"videos[{index}]: {exc}") from exc
     return work
 
 
-def analyze(work, frames_for, tagger, face_extractor=None, grouper=None, *, requested_frames=3):
+def analyze(work, frames_for, tagger, face_extractor=None, grouper=None, *, requested_frames=3,
+            caller_checks_digest=False):
     if (face_extractor is None) != (grouper is None):
         raise ValueError("face extractor and grouper must be supplied together")
     observations = {}
     results = []
     for index, (path, result) in enumerate(work):
-        expected = result.get('_expectedDesktopSha256')
-        if expected and desktop_digest(path) != expected:
+        # Queue and incremental wrappers verify each file around this callback.
+        expected = result.get('_expectedDesktopSha256') or result.get('phoneSha256')
+        digest = None if caller_checks_digest else desktop_digest(path)
+        if digest is not None and expected and digest != expected:
             raise ValueError('desktop copy differs from the manifest SHA-256')
         votes, open_votes, open_names, decoded = Counter(), Counter(), {}, 0
         vectors = []
@@ -85,7 +92,7 @@ def analyze(work, frames_for, tagger, face_extractor=None, grouper=None, *, requ
                 open_votes[key] += 1
             if face_extractor is not None:
                 vectors.extend(face_extractor.extract(frame)[:4])
-        if expected and desktop_digest(path) != expected:
+        if digest is not None and desktop_digest(path) != digest:
             raise ValueError('desktop copy changed during analysis')
         results.append({**{key: value for key, value in result.items() if key != '_expectedDesktopSha256'}, "visualAnalysis": {
             "status": ("NO_FRAMES" if not decoded else
@@ -96,6 +103,8 @@ def analyze(work, frames_for, tagger, face_extractor=None, grouper=None, *, requ
             'openTags': [{'name': open_names[key], 'supportFrames': open_votes[key]}
                          for key in sorted(open_votes, key=lambda key: (-open_votes[key], key))[:8]],
         }})
+        if digest is not None:
+            results[-1]['desktopSha256'] = digest
         if face_extractor is not None:
             observations[str(index)] = vectors
     if grouper is not None:
@@ -160,28 +169,22 @@ def incremental(work, previous, config, analyze_pending):
             if any(value is not None and not isinstance(value, str) for value in key):
                 raise ValueError('Invalid identity in previous results')
             old[key] = row if key not in old else None
-    pending, rows, digests = [], [], []
+    output = []
     for path, base in work:
         digest = desktop_digest(path)
         if base.get('_expectedDesktopSha256') not in (None, digest):
             raise ValueError('desktop copy differs from the manifest SHA-256')
-        digests.append(digest)
         cached = old.get((base.get('mediaKey'), base.get('path')))
         visual = None
         if cached and cached.get('desktopSha256') == digest:
             visual = cached_analysis(cached.get('visualAnalysis'), config['frames'],
                                      adaptive=config.get('sampling') == 'adaptive-v1')
         if visual is not None:
-            rows.append({**base, 'visualAnalysis': visual})
+            result = {**base, 'visualAnalysis': visual}
         else:
-            pending.append((path, base))
-            rows.append(None)
-    fresh = iter(analyze_pending(pending))
-    output = []
-    for (path, _), row, digest in zip(work, rows, digests):
+            result, = analyze_pending([(path, base)])
         if desktop_digest(path) != digest:
             raise ValueError('A desktop video changed during analysis; retry with a stable copy')
-        result = row if row is not None else next(fresh)
         output.append({**{key: value for key, value in result.items() if key != '_expectedDesktopSha256'},
                        'desktopSha256': digest})
     return output
@@ -220,7 +223,8 @@ def main():
         if not root.is_dir():
             raise ValueError("video_root must be a directory")
         data = read_json(args.manifest)
-        work = plan(data.get("videos") if isinstance(data, dict) else data, root, defer_digest=bool(args.queue))
+        # Each execution path validates content immediately around its own analysis.
+        work = plan(data.get("videos") if isinstance(data, dict) else data, root, defer_digest=True)
         import cv2
         tagger = LocalVisualTagger(cv2, args.model, args.port)
         extractor = grouper = None
@@ -235,7 +239,7 @@ def main():
 
             def run_pending(items):
                 return analyze(items, lambda path: sampler(cv2, path, args.frames), tagger, extractor, grouper,
-                               requested_frames=args.frames)
+                               requested_frames=args.frames, caller_checks_digest=bool(args.queue or args.previous))
 
             config = None
             if extractor is None and isinstance(tagger.digest, str) and tagger.digest:
@@ -256,7 +260,7 @@ def main():
                 if not results:
                     raise ValueError('Queue produced no usable results; retry with the same queue')
             else:
-                results = incremental(work, previous, config, run_pending) if config is not None else run_pending(work)
+                results = incremental(work, previous, config, run_pending) if previous is not None else run_pending(work)
         except cv2.error as exc:
             raise ValueError("OpenCV could not decode or analyze a sampled frame") from exc
         report = {"schemaVersion": 1, "classifierVersion": CLASSIFIER_VERSION,

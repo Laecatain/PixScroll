@@ -22,7 +22,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.example.reader.data.classification.ClassificationCapacityException
 import com.example.reader.data.classification.ClassificationImportPreview
+import com.example.reader.data.classification.ImportContentException
+import com.example.reader.data.classification.contentChecks
 import com.example.reader.data.classification.ClassificationLabel
 import com.example.reader.data.classification.ClassificationRepository
 import com.example.reader.data.classification.PersonGroup
@@ -47,6 +50,7 @@ fun VideoClassificationScreen(
     var inventory by remember { mutableStateOf(emptyList<MediaItem>()) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
+    var capacityError by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<ClassificationImportPreview?>(null) }
     var reset by remember { mutableStateOf(false) }
     var fingerprintDialog by remember { mutableStateOf<List<List<InventoryRow>>?>(null) }
@@ -74,6 +78,8 @@ fun VideoClassificationScreen(
         scope.launch {
             try { block() }
             catch (cancelled: CancellationException) { throw cancelled }
+            catch (e: ClassificationCapacityException) { capacityError = e.limit.description }
+            catch (_: ImportContentException) { message = "视频内容校验失败，未保存。请重新核对视频副本与清单。" }
             catch (_: Exception) { message = "操作失败：请检查媒体权限、文件格式或可用空间。" }
             finally { busy = false }
         }
@@ -300,20 +306,34 @@ fun VideoClassificationScreen(
             }) { Text("清除") } }, dismissButton = { TextButton(onClick = { reset = false }) { Text("取消") } })
     }
     preview?.let { report ->
+        val checks = report.contentChecks().size
+        val canSave = report.matchedCount > 0 && report.capacityLimit == null
         AlertDialog(onDismissRequest = { if (!busy) preview = null }, title = { Text("导入预检") },
             text = {
                 Text(buildString {
                     append("匹配 ${report.matchedCount} / ${report.totalCount}，未找到 ${report.unmatchedCount}，冲突 ${report.conflictCount}，重复 ${report.duplicateCount}。")
                     if (report.skippedCount > 0) append("未解码出画面 ${report.skippedCount} 条，已跳过并保留原结果。")
-                    append("仅保存匹配项；同一视频原自动结果会更新，手动排除仍保留。")
-                })
+                    if (report.protectedVisualCount > 0) append("${report.protectedVisualCount} 条缺少完整画面分析，将保留已有视觉结果或人物组。")
+                    if (report.capacityLimit != null) {
+                        append("合并后超出容量：${report.capacityLimit.description}。无法保存，原有数据未变。")
+                    } else if (canSave) {
+                        append("仅更新匹配项，保留手动纠错。")
+                        if (checks > 0) append("确认后将完整读取 $checks 个本机视频核对指纹；校验失败则整批不保存。")
+                    }
+                }, modifier = Modifier.verticalScroll(rememberScrollState()))
             },
-            confirmButton = { TextButton(enabled = !busy && report.matchedCount > 0, onClick = {
+            confirmButton = { TextButton(enabled = !busy && canSave, onClick = {
                 preview = null
                 runOperation {
                     val latest = media.classificationInventory()
-                    val applied = repository.applyImport(report, latest)
                     inventory = latest
+                    if (checks > 0) hashing = currentCoroutineContext().job
+                    val applied = try {
+                        repository.applyImport(report, latest) {
+                            hashing = null
+                            media.classificationInventory().also { inventory = it }
+                        }
+                    } finally { hashing = null }
                     message = if (applied) "已保存 ${report.matchedCount} 条结果。" else "匹配结果已变化，请重新预检。"
                 }
             }) { Text("确认保存") } },
@@ -381,5 +401,10 @@ fun VideoClassificationScreen(
                     }) { Text("${if (label in excluded) "恢复" else "排除"} ${label.displayName}") }
                 }
             } }, confirmButton = { TextButton(onClick = { editing = null }) { Text("完成") } })
+    }
+    capacityError?.let { reason ->
+        AlertDialog(onDismissRequest = { capacityError = null }, title = { Text("分类存档容量已达上限") },
+            text = { Text("$reason。本次修改未保存，原有数据未变。") },
+            confirmButton = { TextButton(onClick = { capacityError = null }) { Text("知道了") } })
     }
 }

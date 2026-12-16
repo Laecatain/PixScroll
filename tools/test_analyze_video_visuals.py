@@ -87,9 +87,14 @@ class VisualExperimentTest(unittest.TestCase):
             def extract(self, frame):
                 return [(1.0, 0.0)] if frame == 'a' else []
 
+        hashed = patch('tools.analyze_video_visuals.desktop_digest', return_value='a' * 64)
+        hashed.start()
+        self.addCleanup(hashed.stop)
         rows = analyze([('first', {'mediaKey': 'one'}), ('second', {'mediaKey': 'two'}),
                         ('missing', {'mediaKey': 'three'})],
                        lambda path: ['a', 'b'] if path != 'missing' else [], Tagger(), Faces(), group_faces)
+        self.assertEqual(rows[0]['desktopSha256'], 'a' * 64)
+        self.assertNotIn('phoneSha256', rows[0])
         self.assertEqual(rows[0]['personGroupCandidates'], rows[1]['personGroupCandidates'])
         self.assertEqual(len(rows[0]['personGroupCandidates']), 1)
         self.assertEqual(rows[2]['personGroupCandidates'], [])
@@ -112,7 +117,7 @@ class VisualExperimentTest(unittest.TestCase):
         output = BytesIO()
         cv = SimpleNamespace(error=RuntimeError)
         # Keep the bytes observable after the mocked file context exits.
-        with patch.dict('sys.modules', {'cv2': cv}), patch('sys.argv', [
+        with patch('tools.analyze_video_visuals.desktop_digest', return_value='a' * 64), patch.dict('sys.modules', {'cv2': cv}), patch('sys.argv', [
             'visual', 'input.json', '.', 'output.json', '--model', 'sample:latest',
         ]), patch('tools.analyze_video_visuals.read_json', return_value=[video]), patch(
             'tools.analyze_video_visuals.plan', return_value=[('a.mp4', result)]

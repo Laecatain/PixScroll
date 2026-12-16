@@ -1,5 +1,17 @@
 """Bounded JSON input for the desktop classification experiment."""
 import json
+import re
+
+
+def digest_field(row, field):
+    """Missing digests are supported; malformed supplied bindings must never become optional."""
+    if field not in row:
+        return None
+    value = row[field]
+    if not isinstance(value, str) or not re.fullmatch('[0-9a-fA-F]{64}', value):
+        raise ValueError(f'invalid {field} SHA-256')
+    return value.lower()
+
 
 MAX_JSON_BYTES = 32 * 1024 * 1024
 MAX_VIDEO_ROWS = 50_000

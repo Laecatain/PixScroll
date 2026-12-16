@@ -92,7 +92,7 @@ def visual_rows(args, videos, header, states):
 
     def pending(items):
         return visual.analyze(items, lambda path: sampler(cv2, path, args.frames), tagger,
-                              requested_frames=args.frames)
+                              requested_frames=args.frames, caller_checks_digest=True)
 
     def results():
         claimed.clear()

@@ -20,6 +20,13 @@ enum class ClassificationLabel(val displayName: String) {
 
     val id: String get() = name
 
+    // Fixed IDs reserved for the desktop vision vocabulary, including legacy reports.
+    internal val isVisual: Boolean get() = when (this) {
+        WHITE_HAIR, CAT_EARS, ARMOR, STAGE_COSTUME, SCHOOL_UNIFORM, MASK, MECHA, STAGE,
+        DANCE, OUTDOOR, BEACH, SNOW, CITY_NIGHT, ANIMATED_FRAME, GAME_HUD, ILLUSTRATION -> true
+        else -> false
+    }
+
     internal companion object {
         private val byId = entries.associateBy { it.id }
         fun fromId(id: String) = byId[id] ?: invalidClassification("Unknown classification label ID")
@@ -105,6 +112,8 @@ class ClassificationImportPreview internal constructor(
     internal val owner: Any,
     internal val report: ClassificationReport,
     internal val plan: ImportPlan,
+    val protectedVisualCount: Int = 0,
+    val capacityLimit: ClassificationLimit? = null,
 ) {
     val reportId: UUID? get() = report.personScope
     val totalCount: Int get() = report.rows.size
@@ -115,7 +124,17 @@ class ClassificationImportPreview internal constructor(
     val skippedCount: Int get() = plan.skippedCount
 }
 
-class ClassificationFormatException internal constructor(message: String) : IllegalArgumentException(message)
+enum class ClassificationLimit(val description: String) {
+    ROWS("任一类记录最多 50,000 条"),
+    OBJECTS("总对象数最多 500,000 个"),
+    BYTES("本机分类存档最多 32 MiB"),
+    DECISIONS("单个视频最多 128 项开放标签决定"),
+}
+
+class ClassificationCapacityException internal constructor(val limit: ClassificationLimit) :
+    ClassificationFormatException(limit.description)
+
+open class ClassificationFormatException internal constructor(message: String) : IllegalArgumentException(message)
 
 internal fun invalidClassification(message: String): Nothing = throw ClassificationFormatException(message)
 internal fun <T> immutableSet(values: Collection<T>): Set<T> = Collections.unmodifiableSet(LinkedHashSet(values))
@@ -148,6 +167,8 @@ internal fun MediaItem.inventoryRow(): InventoryRow {
 }
 internal fun MediaItem.videoIdentity(): VideoIdentity? = inventoryRow().identity()
 
+internal enum class VisualUpdate { ABSENT, PARTIAL, REPLACE }
+
 internal data class ReportRow(
     val mediaKey: String?,
     val stamp: VideoStamp,
@@ -155,5 +176,8 @@ internal data class ReportRow(
     val groupIds: Set<String>,
     val openTags: Set<OpenTag> = emptySet(),
     val noFrames: Boolean = false,
+    val visualUpdate: VisualUpdate = VisualUpdate.ABSENT,
+    val desktopSha256: String? = null,
+    val phoneSha256: String? = null,
 )
 internal data class ClassificationReport(val personScope: UUID?, val rows: List<ReportRow>)

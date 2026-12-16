@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+from uuid import UUID
 from collections import Counter
 from pathlib import Path
 
 if __package__:
-    from .video_manifest_io import media_key as identity, read_json, validate_rows
+    from .video_manifest_io import digest_field, media_key as identity, read_json, validate_rows
 else:
-    from video_manifest_io import media_key as identity, read_json, validate_rows
+    from video_manifest_io import digest_field, media_key as identity, read_json, validate_rows
 
 
 # Android ClassificationLabel includes legacy fixed visual IDs as well as current outputs.
@@ -40,7 +42,31 @@ def _check_labels(labels, field):
         seen.add(value)
 
 
-def _validate_record(record, index):
+def _scope(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r'[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}', value):
+        raise ValueError('invalid report UUID')
+    return UUID(value)
+
+
+def _person_scope(result):
+    scope = _scope(result['reportId']) if 'reportId' in result else None
+    if 'personGrouping' in result:
+        grouping = result['personGrouping']
+        if not isinstance(grouping, dict):
+            raise ValueError('expected personGrouping object')
+        declared = _scope(grouping.get('scope'))
+        if scope and declared != scope:
+            raise ValueError('conflicting report UUIDs')
+        scope = declared
+    return scope
+
+
+def _bounded_string(value, limit):
+    return isinstance(value, str) and len(value.encode('utf-16-le')) <= 2 * limit
+
+
+def _validate_record(record, index, scope):
     field = f"results[{index}]"
     # Legacy identity-only previews omit labels. Validate every supplied fixed label,
     # keeping the two arrays independent as Android unions them after validation.
@@ -51,10 +77,37 @@ def _validate_record(record, index):
     visual = record.get("visualAnalysis", {})
     if not isinstance(visual, dict):
         raise ValueError(f"expected an object at {field}.visualAnalysis")
-    if visual.get("status") is not None and not isinstance(visual["status"], str):
+    if visual.get("status") is not None and not _bounded_string(visual["status"], 16384):
         raise ValueError(f"expected a string at {field}.visualAnalysis.status")
     if "tags" in visual:
         _check_labels(visual["tags"], f"{field}.visualAnalysis.tags")
+    tags = visual.get('openTags', [])
+    validate_rows(tags, f'{field}.visualAnalysis.openTags', limit=8)
+    for i, tag in enumerate(tags):
+        if (not isinstance(tag, dict) or not _bounded_string(tag.get('name'), 256)
+                or type(tag.get('supportFrames')) is not int or not 1 <= tag['supportFrames'] <= 256):
+            raise ValueError(f'invalid {field}.visualAnalysis.openTags[{i}]')
+    groups = record.get('personGroupCandidates', [])
+    validate_rows(groups, f'{field}.personGroupCandidates', limit=64)
+    if groups and (scope is None or any(not isinstance(g, str) or not re.fullmatch(r'face-group-[0-9]{4,8}', g)
+                                       for g in groups) or len(set(groups)) != len(groups)):
+        raise ValueError(f'invalid or unscoped {field}.personGroupCandidates')
+    for key, limit in [('name', 1024), ('path', 8192), ('folderPath', 8192)]:
+        if key in record and not _bounded_string(record[key], limit):
+            raise ValueError(f'invalid {field}.{key}')
+    if 'path' in record and 'folderPath' in record and record['path'] != record['folderPath']:
+        raise ValueError(f'conflicting paths at {field}')
+    for key in ('size', 'dateModified'):
+        if key in record and (type(record[key]) is not int or not 0 <= record[key] < 2**63):
+            raise ValueError(f'invalid {field}.{key}')
+    media = identity(record)
+    if media and ('\0' in media or not _bounded_string(media, 8192)):
+        raise ValueError(f'invalid {field}.mediaKey')
+    phone = digest_field(record, 'phoneSha256')
+    desktop = digest_field(record, 'desktopSha256')
+    if phone and phone != desktop:
+        raise ValueError(f'{field}.phoneSha256 requires matching desktopSha256')
+    return desktop
 
 
 def signature(row):
@@ -82,7 +135,9 @@ def preview(videos, result, *, require_labels=False):
         validate_rows(rows, field)
         if not all(isinstance(row, dict) for row in rows):
             raise ValueError(f"expected objects in {field}")
+    scope = _person_scope(result)
     by_key, by_signature = {}, {}
+    trusted = [digest_field(video, 'sha256') for video in videos]
     for index, video in enumerate(videos):
         for lookup, value in ((by_key, identity(video)), (by_signature, signature(video))):
             if value is not None:
@@ -92,7 +147,7 @@ def preview(videos, result, *, require_labels=False):
     for index, record in enumerate(records):
         if require_labels and "labels" not in record:
             raise ValueError(f"missing results[{index}].labels array")
-        _validate_record(record, index)
+        desktop = _validate_record(record, index, scope)
         key, stamp = identity(record), signature(record)
         if key is not None:
             sources[key] += 1
@@ -103,10 +158,14 @@ def preview(videos, result, *, require_labels=False):
             row["status"] = "AMBIGUOUS"
         elif candidates:
             target = candidates[0]
-            if hits and (stamp is None or stamp != signature(videos[target])):
+            target_key = identity(videos[target])
+            if target_key is None or (hits and (stamp is None or stamp != signature(videos[target]))):
                 row["status"] = "STALE_OR_UNVERIFIED"
+            elif len(by_key[target_key]) != 1:
+                row["status"] = "AMBIGUOUS"
             else:
-                row.update(status="MATCHED", videoIndex=target, method="KEY" if hits else "PATH_SIZE_MTIME")
+                status = 'DIGEST_MISMATCH' if desktop and trusted[target] and desktop != trusted[target] else 'MATCHED'
+                row.update(status=status, videoIndex=target, method="KEY" if hits else "PATH_SIZE_MTIME")
                 targets[target] += 1
         report.append(row)
 
@@ -116,7 +175,7 @@ def preview(videos, result, *, require_labels=False):
             row["status"] = "DUPLICATE_RESULT"
         elif record.get("visualAnalysis", {}).get("status") == "NO_FRAMES":
             row["status"] = "SKIPPED_NO_FRAMES"
-        else:
+        elif row['status'] != 'DIGEST_MISMATCH':
             continue
         row.pop("videoIndex", None)
         row.pop("method", None)
