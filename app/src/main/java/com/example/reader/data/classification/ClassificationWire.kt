@@ -54,6 +54,36 @@ internal fun readReport(input: InputStream): ClassificationReport {
     return ClassificationReport(scope, rows)
 }
 
+// A complete analysis can erase older evidence, even when its tag arrays are empty.
+// Check supplied counts after reading the whole object, independent of field order.
+private class VisualFrames {
+    var sampled: Long? = null
+    var requested: Long? = null
+    private var maxSupport = 0L
+
+    fun support(count: Long) {
+        requireJson(count in 1..MAX_OPEN_TAG_SUPPORT.toLong())
+        maxSupport = maxOf(maxSupport, count)
+    }
+
+    fun validate(status: String?) {
+        val target = requested
+        if (target != null) {
+            requireJson(target > 0 && maxSupport <= target)
+            if (status == "LIMITED_SAMPLE") requireJson(target > maxOf(1L, maxSupport))
+        }
+        if (status == "NO_FRAMES") requireJson(maxSupport == 0L)
+        val count = sampled ?: return // Legacy v1 reports may omit frame counts.
+        requireJson(count >= maxSupport && (target == null || count <= target))
+        when {
+            status == "NO_FRAMES" -> requireJson(count == 0L)
+            status == "LIMITED_SAMPLE" -> requireJson(count > 0 && (target == null || count < target))
+            status == "ANALYZED" || (status == null && maxSupport > 0) ->
+                requireJson(count > 0 && (target == null || count == target))
+        }
+    }
+}
+
 private fun ClassificationJson.reportRow(): ReportRow {
     val identity = IdentityFields()
     var labels: Set<ClassificationLabel>? = null
@@ -61,6 +91,7 @@ private fun ClassificationJson.reportRow(): ReportRow {
     var openTags = emptySet<OpenTag>()
     var groupIds = emptySet<String>()
     var visualStatus: String? = null
+    val frames = VisualFrames()
     var desktopSha256: String? = null
     var phoneSha256: String? = null
     obj { field ->
@@ -73,8 +104,10 @@ private fun ClassificationJson.reportRow(): ReportRow {
             field == "visualAnalysis" -> obj { member ->
                 when (member) {
                     "status" -> visualStatus = optionalString()
-                    "tags" -> visualLabels = labelObjects()
-                    "openTags" -> openTags = readOpenTags()
+                    "sampledFrames" -> frames.sampled = long()
+                    "requestedFrames" -> frames.requested = long()
+                    "tags" -> visualLabels = labelObjects(frames)
+                    "openTags" -> openTags = readOpenTags(frames::support)
                     else -> skip()
                 }
             }
@@ -83,6 +116,7 @@ private fun ClassificationJson.reportRow(): ReportRow {
         }
     }
     checkReportDigests(phoneSha256, desktopSha256)
+    frames.validate(visualStatus)
     // Legacy v1 reports may carry real visual evidence without a status. An empty
     // or unknown-status analysis is not evidence that a previous suggestion was wrong.
     val update = when {
@@ -97,7 +131,7 @@ private fun ClassificationJson.reportRow(): ReportRow {
         desktopSha256 = desktopSha256, phoneSha256 = phoneSha256)
 }
 
-internal fun ClassificationJson.readOpenTags(): Set<OpenTag> {
+internal fun ClassificationJson.readOpenTags(onSupport: (Long) -> Unit = {}): Set<OpenTag> {
     val tags = linkedMapOf<String, OpenTag>()
     array(MAX_OPEN_TAGS) {
         var name: String? = null
@@ -112,6 +146,7 @@ internal fun ClassificationJson.readOpenTags(): Set<OpenTag> {
         val normalized = normalizeOpenLabel(name ?: invalidClassification("Missing open tag name"))
         val frames = support ?: invalidClassification("Missing open tag support")
         requireJson(frames in 1..MAX_OPEN_TAG_SUPPORT.toLong())
+        onSupport(frames)
         // Untrusted names with unsupported characters are not exposed for review.
         if (normalized != null) {
             val key = openLabelKey(normalized)
@@ -121,9 +156,19 @@ internal fun ClassificationJson.readOpenTags(): Set<OpenTag> {
     return immutableSet(tags.values)
 }
 
-private fun ClassificationJson.labelObjects(): Set<ClassificationLabel> = uniqueArray(ClassificationLabel.entries.size) {
+private fun ClassificationJson.labelObjects(
+    frames: VisualFrames? = null,
+): Set<ClassificationLabel> = uniqueArray(ClassificationLabel.entries.size) {
     var label: ClassificationLabel? = null
-    obj { field -> if (field == "id") label = ClassificationLabel.fromId(string(64)) else skip() }
+    var support = 1L // A visual tag implies at least one frame, even without an explicit count.
+    obj { field ->
+        when {
+            field == "id" -> label = ClassificationLabel.fromId(string(64))
+            field == "supportFrames" && frames != null -> support = long()
+            else -> skip()
+        }
+    }
+    frames?.support(support)
     label ?: invalidClassification("Missing label ID")
 }
 

@@ -1,0 +1,87 @@
+package com.example.reader.data.classification
+
+import com.example.reader.data.classification.ClassificationLabel.*
+import java.io.File
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/** Paired with tools/test_classification_quality.py. Ground truth is synthetic, never model output. */
+class ClassificationQualityTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val inventory = listOf("clip01", "真人", "Gameplay", "动画与真人", "Live-Action", "动画", "旅行", "clip08", "录屏")
+        .mapIndexed { i, name -> InventoryRow("test:${i + 1}", VideoStamp("$name.mp4", "/fixture/$name.mp4", 200, 100), true) }
+    private fun id(n: Int) = checkNotNull(inventory[n - 1].identity())
+    private fun report() = checkNotNull(javaClass.getResourceAsStream("/classification/quality-v1.json"))
+
+    // The ninth item has no frames and is scored only for correct skipping.
+    private val truth = listOf(
+        setOf(ANIMATED_FRAME), setOf(LIVE_ACTION), setOf(GAMEPLAY, GAME_HUD),
+        setOf(ANIMATION, LIVE_ACTION, ANIMATED_FRAME), setOf(LIVE_ACTION),
+        setOf(GAMEPLAY, GAME_HUD), setOf(TRAVEL), setOf(ILLUSTRATION),
+    )
+    private data class Score(val correct: Int, val extra: Int, val missed: Int, val exact: Int)
+
+    private fun score(state: ClassificationState, omit: Map<Int, ClassificationLabel> = emptyMap()): Score {
+        var correct = 0
+        var extra = 0
+        var missed = 0
+        var exact = 0
+        truth.forEachIndexed { index, expected ->
+            val n = index + 1
+            val labels = checkNotNull(state.classificationFor(id(n))).labels
+            val predicted = labels.filterTo(mutableSetOf()) { it != UNKNOWN && it != omit[n] }
+            correct += predicted.intersect(expected).size
+            extra += (predicted - expected).size
+            missed += (expected - predicted).size
+            if (predicted == expected) exact++
+        }
+        return Score(correct, extra, missed, exact)
+    }
+
+    @Test fun `semantic errors survive matching and exclusion fixes extras but cannot supply missing labels`() = runBlocking {
+        val storage = ClassificationStorage(File(temp.root, "synthetic.json"))
+        val repo = ClassificationRepository(storage)
+        suspend fun ingest() {
+            val preview = report().use { repo.previewRows(it, inventory) }
+            assertEquals(8, preview.matchedCount)
+            assertEquals(1, preview.skippedCount)
+            assertEquals(0, preview.conflictCount)
+            assertTrue(repo.applyRows(preview, inventory))
+        }
+        ingest()
+        val initial = storage.load()
+        assertNull(initial.classificationFor(id(9)))
+        assertEquals(setOf(1, 8), (1..8).filter { UNKNOWN in initial.classificationFor(id(it))!!.labels }.toSet())
+        assertEquals(Score(10, 5, 2, 3), score(initial))
+        // Exactly the fixed tags marked REVIEW in the shared report. Never change the production policy.
+        val weak = mapOf(2 to ANIMATED_FRAME, 3 to GAME_HUD, 7 to ILLUSTRATION, 8 to ILLUSTRATION)
+        assertEquals(Score(8, 3, 4, 4), score(initial, weak))
+        assertEquals(setOf("纸伞"), initial.pendingOpenLabelsFor(id(1)))
+        assertTrue(initial.openLabelsFor(id(1)).isEmpty())
+
+        // Scripted, deliberately correct human actions. A real user can also make mistakes.
+        for ((n, label) in mapOf(2 to ANIMATED_FRAME, 3 to ILLUSTRATION, 5 to ACTION, 6 to ANIMATION, 7 to ILLUSTRATION)) {
+            assertTrue(label in initial.classificationFor(id(n))!!.labels)
+            repo.setExcluded(id(n), label, true)
+        }
+        assertTrue(repo.reviewOpenLabel(id(1), "纸伞", "油纸伞"))
+        assertTrue(repo.reviewOpenLabel(id(2), "夜景", null))
+        assertTrue(repo.reviewOpenLabel(id(6), "小地图", "小地图"))
+        val corrected = storage.load()
+        assertEquals(Score(10, 0, 2, 6), score(corrected))
+        assertEquals(setOf("油纸伞"), corrected.openLabelsFor(id(1)))
+        assertTrue(corrected.pendingOpenLabelsFor(id(2)).isEmpty())
+        assertTrue(corrected.openLabelsFor(id(2)).isEmpty())
+        assertEquals(setOf("小地图"), corrected.openLabelsFor(id(6)))
+        assertEquals(initial.classifications, corrected.classifications)
+        repo.setExcluded(id(3), GAME_HUD, true)
+        assertEquals(Score(9, 0, 3, 5), score(storage.load()))
+        repo.setExcluded(id(3), GAME_HUD, false)
+        assertTrue(corrected.matches(storage.load()))
+        ingest()
+        assertTrue(corrected.matches(storage.load()))
+    }
+}

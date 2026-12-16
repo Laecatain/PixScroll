@@ -77,6 +77,53 @@ class ClassificationProtectionTest {
         }
     }
 
+    @Test fun `contradictory frame counts fail preview before replacing earlier evidence`() {
+        storage.save(original)
+        val repo = ClassificationRepository(storage)
+        val before = file.readBytes()
+        for (visual in listOf(
+            """{"status":"ANALYZED","sampledFrames":0,"requestedFrames":3,"tags":[]}""",
+            """{"status":"ANALYZED","sampledFrames":1,"requestedFrames":3}""",
+            """{"status":"ANALYZED","sampledFrames":4,"requestedFrames":3}""",
+            """{"status":"ANALYZED","sampledFrames":-1}""",
+            """{"status":"ANALYZED","requestedFrames":0}""",
+            """{"status":"ANALYZED","sampledFrames":true}""",
+            """{"status":"ANALYZED","requestedFrames":"3"}""",
+            """{"status":"ANALYZED","tags":[{"id":"GAME_HUD","supportFrames":2}],"sampledFrames":1}""",
+            """{"status":"ANALYZED","openTags":[{"name":"Lake","supportFrames":2}],"sampledFrames":1}""",
+            """{"status":"ANALYZED","tags":[{"id":"GAME_HUD","supportFrames":0}]}""",
+            """{"status":"ANALYZED","tags":[{"id":"GAME_HUD","supportFrames":257}]}""",
+            """{"status":"ANALYZED","tags":[{"id":"GAME_HUD","supportFrames":null}]}""",
+            """{"status":"ANALYZED","tags":[{"id":"GAME_HUD","supportFrames":1.0}]}""",
+            """{"status":"NO_FRAMES","sampledFrames":1}""",
+            """{"status":"NO_FRAMES","tags":[{"id":"GAME_HUD"}]}""",
+            """{"status":"NO_FRAMES","openTags":[{"name":"Lake","supportFrames":1}]}""",
+            """{"status":"LIMITED_SAMPLE","sampledFrames":0}""",
+            """{"status":"LIMITED_SAMPLE","sampledFrames":3,"requestedFrames":3}""",
+            """{"status":"LIMITED_SAMPLE","requestedFrames":1}""",
+            """{"status":null,"tags":[{"id":"GAME_HUD"}],"sampledFrames":1,"requestedFrames":3}""",
+        )) {
+            assertThrows(visual, ClassificationFormatException::class.java) {
+                repo.previewRows(report(visual), listOf(row))
+            }
+            assertEquals(old.openTags, storage.load().classifications.getValue(id.mediaKey).openTags)
+            assertArrayEquals(before, file.readBytes())
+        }
+    }
+
+    @Test fun `completed short or legacy empty analysis may still replace old evidence`() = runBlocking {
+        for (visual in listOf(
+            """{"status":"ANALYZED","tags":[]}""",
+            """{"sampledFrames":1,"requestedFrames":1,"status":"ANALYZED","tags":[]}""",
+        )) {
+            storage.save(original)
+            val repo = ClassificationRepository(storage)
+            val preview = repo.previewRows(report(visual), listOf(row))
+            assertTrue(repo.applyRows(preview, listOf(row)))
+            assertTrue(storage.load().classifications.getValue(id.mediaKey).openTags.isEmpty())
+        }
+    }
+
     @Test fun `legacy group only update still replaces scoped groups without removing open candidates`() = runBlocking {
         storage.save(original)
         val repo = ClassificationRepository(storage)

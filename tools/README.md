@@ -40,7 +40,7 @@ python -B -m tools.analyze_video_visuals manifest.json D:\Videos visual-result.j
 
 - 默认从每个视频取最多 3 帧（可选 1–5），输出规则标签及 `visualAnalysis.tags`。固定画面标签只保留动画画面、游戏界面及插画等核心类型；造型、动作和场景用短语候选 `visualAnalysis.openTags` 输出，手机上需手动接受才成为筛选标签。旧报告中的固定描述标签仍可读取；两帧命中为 `SUGGESTED`，单帧为 `REVIEW`，不是概率。没有可解码帧时标记 `NO_FRAMES`，少于请求帧数时标记 `LIMITED_SAMPLE`；模型请求失败会中止，避免把失败误报成无标签。人物分组每帧最多提取四张较大的合格人脸。
 - 人物比对只在内存进行，只报告出现在两个或更多视频中的疑似分组。不会猜姓名或角色名；不保存分析帧或向量。`personGroupCandidates` 里的编号只在同一份报告的 `personGrouping.scope` 内有效；重新跑或跨批不能合并同号分组。报告仍含原始媒体元数据和人物关联，不宜共享。
-- 桌面命令只生成本地 JSON，不会直接写入 Android；手机端需手动预检和确认。桌面预检验证媒体匹配与固定标签格式，不判定视觉标签或人物关联是否正确。
+- 桌面命令只生成本地 JSON，不会直接写入 Android；手机端需手动预检和确认。两端预检会拒绝帧数与分析状态矛盾、标签支持帧数超出采样等异常报告。旧报告可省略采样帧数。预检不判定标签或人物关联是否正确，详见[离线分类质量评估](../docs/video-classification-quality.md)。
 
 运行不需模型的回归测试：`python -B -m tools.test_analyze_video_visuals`。
 

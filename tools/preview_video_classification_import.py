@@ -66,6 +66,40 @@ def _bounded_string(value, limit):
     return isinstance(value, str) and len(value.encode('utf-16-le')) <= 2 * limit
 
 
+def _check_frames(visual, field):
+    # Match Android's replacement rules, including status-less legacy evidence.
+    for key, lower in (('requestedFrames', 1), ('sampledFrames', 0)):
+        if key in visual and (type(visual[key]) is not int or not lower <= visual[key] < 2**63):
+            raise ValueError(f'invalid {field}.{key}')
+    minimum = 0
+    for tag in visual.get('tags', []) + visual.get('openTags', []):
+        support = tag.get('supportFrames', 1)
+        if type(support) is not int or not 1 <= support <= 256:
+            raise ValueError(f'invalid {field} tag supportFrames')
+        minimum = max(minimum, support)
+    status = visual.get('status')
+    target = visual.get('requestedFrames')
+    count = visual.get('sampledFrames')
+    if target is not None and (target < minimum or (status == 'LIMITED_SAMPLE' and target <= max(1, minimum))):
+        raise ValueError(f'inconsistent {field}.requestedFrames')
+    if status == 'NO_FRAMES' and minimum:
+        raise ValueError(f'unexpected {field} tags without frames')
+    if count is None:
+        return
+    if count < minimum or (target is not None and count > target):
+        raise ValueError(f'inconsistent {field}.sampledFrames')
+    if status == 'NO_FRAMES':
+        valid = count == 0
+    elif status == 'LIMITED_SAMPLE':
+        valid = count > 0 and (target is None or count < target)
+    elif status == 'ANALYZED' or (status is None and minimum):
+        valid = count > 0 and (target is None or count == target)
+    else:
+        return
+    if not valid:
+        raise ValueError(f'inconsistent {field} status and frame counts')
+
+
 def _validate_record(record, index, scope):
     field = f"results[{index}]"
     # Legacy identity-only previews omit labels. Validate every supplied fixed label,
@@ -87,6 +121,7 @@ def _validate_record(record, index, scope):
         if (not isinstance(tag, dict) or not _bounded_string(tag.get('name'), 256)
                 or type(tag.get('supportFrames')) is not int or not 1 <= tag['supportFrames'] <= 256):
             raise ValueError(f'invalid {field}.visualAnalysis.openTags[{i}]')
+    _check_frames(visual, f'{field}.visualAnalysis')
     groups = record.get('personGroupCandidates', [])
     validate_rows(groups, f'{field}.personGroupCandidates', limit=64)
     if groups and (scope is None or any(not isinstance(g, str) or not re.fullmatch(r'face-group-[0-9]{4,8}', g)
