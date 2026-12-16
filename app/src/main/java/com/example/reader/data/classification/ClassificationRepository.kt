@@ -257,6 +257,27 @@ class ClassificationRepository internal constructor(private val storage: Classif
         }
     }
 
+    internal suspend fun lookupOpenLabel(
+        review: OpenLabelReview, candidate: String, inventory: List<InventoryRow>,
+    ): OpenLabelLookup? = withContext(Dispatchers.Default) {
+        if (!review.identity.visibleIn(inventory)) {
+            review.close()
+            return@withContext null
+        }
+        val snapshot = mutex.withLock {
+            if (!review.isCurrent(reviewOwner, revision, state.value)) return@withContext null
+            state.value
+        }
+        // The state is immutable. Do not block edits while scanning a large inventory.
+        val context = currentCoroutineContext()
+        val reference = snapshot.openLabelReference(review.identity, candidate, inventory) { context.ensureActive() }
+        context.ensureActive()
+        val lookup = OpenLabelLookup(review, candidate, reference, inventory)
+        mutex.withLock {
+            lookup.takeIf { review.isCurrent(reviewOwner, revision, state.value) }
+        }
+    }
+
     internal suspend fun changeOpenLabel(
         review: OpenLabelReview, action: OpenLabelAction, inventory: List<InventoryRow>,
     ): OpenLabelReview? = withContext(Dispatchers.IO) {
@@ -264,11 +285,16 @@ class ClassificationRepository internal constructor(private val storage: Classif
             review.close()
             return@withContext null
         }
+        if (action is OpenLabelAction.Review && action.lookup?.matches(review, action, inventory) == false) {
+            return@withContext null
+        }
         mutex.withLock {
             // The review can only originate from a successful load in this repository.
             val (next, result) = review.plan(reviewOwner, revision, state.value, action) ?: return@withLock null
             currentCoroutineContext().ensureActive()
             if (!review.isCurrent(reviewOwner, revision, state.value)) return@withLock null
+            // A media notification can invalidate the reference during the scan or lock wait.
+            if (action is OpenLabelAction.Review && action.lookup?.valid == false) return@withLock null
             if (result !== review) updateLocked(next)
             result
         }

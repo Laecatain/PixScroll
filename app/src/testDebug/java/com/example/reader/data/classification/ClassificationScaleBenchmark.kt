@@ -16,7 +16,8 @@ object ClassificationScaleBenchmark {
     @JvmStatic
     fun main(args: Array<String>) {
         val mode = args.single()
-        require(mode in setOf("10000", "50000", "near", "restore10000", "restore50000", "edit10000", "edit50000"))
+        require(mode in setOf("10000", "50000", "near", "restore10000", "restore50000", "edit10000", "edit50000",
+            "reference10000", "reference50000"))
         val localCount = if (mode.startsWith("restore")) mode.removePrefix("restore").toInt() else 0
         val count = mode.removePrefix("edit").toIntOrNull() ?: MAX_ROWS
         val dir = Files.createTempDirectory("pixscroll-scale-").toFile()
@@ -25,6 +26,10 @@ object ClassificationScaleBenchmark {
         val target = File(dir, "target.json")
         try {
             val storage = ClassificationStorage(source)
+            if (mode.startsWith("reference")) {
+                measureReferences(storage, mode.removePrefix("reference").toInt())
+                return
+            }
             storage.save(synthetic(count))
             if (mode.startsWith("edit")) {
                 measureEdits(storage, count, source.length())
@@ -92,6 +97,40 @@ object ClassificationScaleBenchmark {
     }
 
     private val group = PersonGroup(UUID(0, 1), "face-group-0001")
+
+    private fun measureReferences(storage: ClassificationStorage, count: Int) = runBlocking {
+        val base = synthetic(count)
+        val videos = base.classifications.mapValues { (_, video) ->
+            video.copy(openTags = setOf(OpenTag("Sky", 3), OpenTag("Lake", 1)))
+        }
+        storage.save(base.updated(classifications = videos))
+        val repo = ClassificationRepository(storage)
+        val rows = videos.values.map { InventoryRow(it.identity.mediaKey, it.identity.stamp, true) }
+        val id = checkNotNull(rows.first().identity())
+        val review = checkNotNull(repo.openLabelReview(id, rows))
+        suspend fun query() {
+            val result = checkNotNull(repo.lookupOpenLabel(review, "Sky", rows)?.reference)
+            check(result.name == "Blue" && result.count == count / 5)
+        }
+        repeat(4) { query() }
+        val times = List(20) { measureNanoTime { query() } }.sorted()
+        println("rows=$count medianMs=${(times[9] + times[10]) / 2e6} p95Ms=${times[18] / 1e6}")
+        sample("reference") { query() }
+        val state = repo.state.value
+        var checks = 0
+        val cancelled = measureNanoTime {
+            try {
+                state.openLabelReference(id, "Sky", rows) {
+                    if (++checks == 32) throw kotlinx.coroutines.CancellationException()
+                }
+                error("Expected scan cancellation")
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                if (checks != 32) throw cancelled
+            }
+        }
+        println("cancelCheck=$checks elapsedMs=${cancelled / 1e6}")
+        check(repo.state.value === state && !review.canUndo)
+    }
 
     private fun measureEdits(storage: ClassificationStorage, count: Int, bytes: Long) = runBlocking {
         val repo = ClassificationRepository(storage)

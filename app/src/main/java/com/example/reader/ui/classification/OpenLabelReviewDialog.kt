@@ -8,13 +8,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.reader.data.classification.ClassificationCapacityException
 import com.example.reader.data.classification.ClassificationRepository
+import com.example.reader.data.classification.InventoryRow
 import com.example.reader.data.classification.OpenLabelAction
+import com.example.reader.data.classification.OpenLabelLookup
 import com.example.reader.data.classification.OpenLabelReview
 import com.example.reader.data.classification.inventoryRow
 import com.example.reader.data.classification.normalizeOpenLabel
@@ -70,26 +72,34 @@ internal fun OpenLabelReviewDialog(
         }
     }
 
+    // Refresh independently of the filtered page. Never fall back to its stale inventory.
+    suspend fun freshRows(): List<InventoryRow>? {
+        if (stopped) return null
+        val latest = try {
+            media.classificationInventory()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            onInventory(emptyList())
+            onUnavailable()
+            return null
+        }
+        currentCoroutineContext().ensureActive()
+        if (stopped) return null
+        onInventory(latest)
+        return withContext(Dispatchers.Default) {
+            val context = currentCoroutineContext()
+            latest.map { context.ensureActive(); it.inventoryRow() }
+        }
+    }
+
     suspend fun perform(current: OpenLabelReview?, action: OpenLabelAction?) {
         if (stopped) return
         work = currentCoroutineContext().job
         error = null
         try {
-            // Refresh independently of the filtered page. Never fall back to its stale inventory.
-            val latest = try {
-                media.classificationInventory()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                currentCoroutineContext().ensureActive()
-                onInventory(emptyList())
-                onUnavailable()
-                return
-            }
-            currentCoroutineContext().ensureActive()
-            if (stopped) return
-            onInventory(latest)
-            val rows = withContext(Dispatchers.Default) { latest.map(MediaItem::inventoryRow) }
+            val rows = freshRows() ?: return
             val next = if (current == null) {
                 item.videoIdentity()?.let { repository.openLabelReview(it, rows) }
             } else {
@@ -132,7 +142,18 @@ internal fun OpenLabelReviewDialog(
     val edit = editor
     val confirm = confirmation
     if (current != null && edit != null) {
-        EditOpenLabelDialog(current, edit, busy, error, ::submit, ::cancelEdit)
+        EditOpenLabelDialog(current, edit, busy, error, ::submit, ::cancelEdit, media, repository) {
+            val job = currentCoroutineContext().job
+            work = job
+            try {
+                val rows = freshRows() ?: return@EditOpenLabelDialog null
+                repository.lookupOpenLabel(current, edit.source, rows).also {
+                    if (it == null && !stopped) onUnavailable()
+                }
+            } finally {
+                if (work === job) work = null
+            }
+        }
         return
     }
     if (confirm != null) {
@@ -204,9 +225,60 @@ private fun EditOpenLabelDialog(
     error: String?,
     submit: (OpenLabelAction) -> Unit,
     cancel: () -> Unit,
+    media: MediaRepository,
+    repository: ClassificationRepository,
+    lookup: suspend () -> OpenLabelLookup?,
 ) {
     var name by remember(editor) { mutableStateOf(editor.source) }
-    val normalized = normalizeOpenLabel(name)
+    val scope = rememberCoroutineScope()
+    var result by remember(editor) { mutableStateOf<OpenLabelLookup?>(null) }
+    var previousName by remember(editor) { mutableStateOf<String?>(null) }
+    var request by remember(editor) { mutableStateOf<Job?>(null) }
+    var notice by remember(editor) { mutableStateOf<String?>(null) }
+
+    fun discardReference() {
+        if (request == null && result == null) return
+        result?.invalidate()
+        request?.cancel()
+        request = null
+        previousName?.let { name = it }
+        previousName = null
+        result = null
+        notice = "清单或标签已变化，请重新查看。"
+    }
+
+    if (!editor.accepted) {
+        LaunchedEffect(editor, media) { media.mediaStoreChanges.collect { discardReference() } }
+        LaunchedEffect(editor, repository) {
+            var initial = true
+            repository.state.collect {
+                if (!initial) discardReference()
+                initial = false
+            }
+        }
+    }
+    fun startLookup() {
+        if (busy || request != null) return
+        notice = null
+        result = null
+        request = scope.launch {
+            val job = currentCoroutineContext().job
+            try {
+                val found = lookup()
+                currentCoroutineContext().ensureActive()
+                result = found
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice = "暂时无法查询其他视频的用名。"
+            } finally {
+                if (request === job) request = null
+            }
+        }
+    }
+    val reference = result?.reference
+    val displayedName = name
+    val normalized = normalizeOpenLabel(displayedName)
     val key = openLabelKey(editor.source)
     val sources = review.decisions.filter { it.acceptedName?.let(::openLabelKey) == key }
     AlertDialog(onDismissRequest = cancel, title = { Text(if (editor.accepted) "编辑已接受标签" else "审核候选") },
@@ -215,21 +287,54 @@ private fun EditOpenLabelDialog(
             if (editor.accepted && sources.size > 1) {
                 Text("改名或移除会同时影响 ${sources.size} 条来源：${sources.joinToString("、") { it.candidate }}")
             }
-            OutlinedTextField(name, { if (it.length <= 32) name = it }, enabled = !busy,
+            OutlinedTextField(displayedName, { value ->
+                if (value.length <= 32 && value != name) {
+                    name = value
+                    previousName = null
+                }
+            }, enabled = !busy,
                 label = { Text("标签名称") }, singleLine = true, isError = normalized == null)
             if (normalized == null) Text("请输入有效的标签名称。")
             else if (review.accepted.any { openLabelKey(it) == openLabelKey(normalized) } &&
                 (!editor.accepted || openLabelKey(normalized) != key)
             ) Text("保存后将与同名的已接受标签合并。")
+            if (!editor.accepted) {
+                if (request != null) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Text("正在核对其他可见视频的用名…")
+                    TextButton(onClick = {
+                        request?.cancel()
+                        request = null
+                    }) { Text("停止查询") }
+                } else if (reference != null) {
+                    Text("另有 ${reference.count} 个可见视频把「${editor.source}」改成「${reference.name}」。")
+                    TextButton(enabled = !busy, onClick = {
+                        if (result?.reference !== reference) return@TextButton
+                        if (previousName == null) {
+                            previousName = name
+                            name = reference.name
+                        } else {
+                            name = previousName ?: name
+                            previousName = null
+                        }
+                    }) { Text(if (previousName == null) "填入此名称" else "恢复原输入") }
+                } else {
+                    if (result != null) Text("没有一致的改名参考。")
+                    notice?.let { Text(it) }
+                    TextButton(enabled = !busy, onClick = ::startLookup) { Text("查看其他视频的用名") }
+                }
+            }
             if (editor.accepted) TextButton(enabled = !busy, onClick = {
                 submit(OpenLabelAction.Edit(editor.source, null))
             }) { Text("移除") }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         } },
-        confirmButton = { TextButton(enabled = !busy && normalized != null, onClick = {
+        confirmButton = { TextButton(enabled = !busy && request == null && normalized != null, onClick = {
+            // Do not accept the fallback draft between an invalidation and the next frame.
+            if (request != null || name != displayedName || result?.reference !== reference) return@TextButton
             val target = normalized ?: return@TextButton
             submit(if (editor.accepted) OpenLabelAction.Edit(editor.source, target)
-                else OpenLabelAction.Review(editor.source, target))
+                else OpenLabelAction.Review(editor.source, target, result.takeIf { previousName != null }))
         }) { Text("保存标签") } },
         dismissButton = { TextButton(enabled = !busy, onClick = cancel) { Text("取消") } })
 }

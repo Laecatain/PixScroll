@@ -48,6 +48,60 @@ class OpenLabelReviewTest {
         return next
     }
 
+    @Test fun `reference is read only and explicit acceptance changes one video with normal undo`() = runBlocking {
+        val repo = seed(ids.drop(1).associateWith { setOf(OpenLabelDecision("Lights", "Scenery")) })
+        val original = file.readBytes()
+        val review = repo.open()
+        val before = repo.state.value
+        val lookup = checkNotNull(repo.lookupOpenLabel(review, "Lights", inventory))
+        assertEquals("Scenery", lookup.reference?.name)
+        assertEquals(2, lookup.reference?.count)
+        assertFalse(review.canUndo)
+        assertSame(before, repo.state.value)
+        assertArrayEquals(original, file.readBytes())
+
+        val confirmed = checkNotNull(repo.changeOpenLabel(review, Review("Lights", "Scenery", lookup), inventory.reversed()))
+        assertEquals(setOf("Scenery"), confirmed.accepted)
+        assertTrue(confirmed.canUndo)
+        assertTrue(before.updated(openLabelDecisions = before.openLabelDecisions +
+            (id to setOf(OpenLabelDecision("Lights", "Scenery")))).matches(disk.load()))
+        assertNull(repo.lookupOpenLabel(review, "Lights", inventory))
+        val undone = repo.change(confirmed, Undo)
+        assertArrayEquals(original, file.readBytes())
+        assertNull(repo.changeOpenLabel(undone, Review("Lights", "Scenery", lookup), inventory))
+    }
+
+    @Test fun `changed visibility media notification and stale confirmation cannot reuse a reference`() = runBlocking {
+        val repo = seed(ids.drop(1).associateWith { setOf(OpenLabelDecision("Lights", "Scenery")) })
+        val review = repo.open()
+        val original = file.readBytes()
+        val found = checkNotNull(repo.lookupOpenLabel(review, "Lights", inventory))
+        val use = Review("Lights", "Scenery", found)
+        val reduced = inventory.dropLast(1)
+        assertNull(checkNotNull(repo.lookupOpenLabel(review, "Lights", reduced)).reference)
+        assertNull(repo.changeOpenLabel(review, use, reduced))
+        assertNull(repo.changeOpenLabel(review, use, reduced + inventory[1]))
+        assertNull(repo.changeOpenLabel(review, use, reduced + inventory.last().copy(stamp = ids.last().stamp.copy(size = 8))))
+        assertNull(repo.changeOpenLabel(review, Review("Set", "Scenery", found), inventory))
+        assertNull(repo.changeOpenLabel(review, Review("Lights", "Other", found), inventory))
+        assertNull(repo.changeOpenLabel(repo.open(), use, inventory))
+        val x = inventory[1].copy(mediaKey = "x", stamp = ids[1].stamp.copy(size = 111))
+        val y = inventory[2].copy(mediaKey = "y", stamp = ids[2].stamp.copy(size = 222))
+        val repeated = checkNotNull(repo.lookupOpenLabel(review, "Lights", inventory + listOf(x, x, y)))
+        assertEquals(2, repeated.reference?.count)
+        assertNull(repo.changeOpenLabel(review, Review("Lights", "Scenery", repeated), inventory + listOf(x, y, y)))
+        found.invalidate()
+        assertNull(repo.changeOpenLabel(review, use, inventory))
+        assertArrayEquals(original, file.readBytes())
+        val recent = checkNotNull(repo.lookupOpenLabel(review, "Lights", inventory))
+        repo.change(repo.open(ids.last()), Edit("Scenery", null))
+        val newer = file.readBytes()
+        assertNull(repo.changeOpenLabel(review, Review("Lights", "Scenery", recent), inventory))
+        assertNull(repo.lookupOpenLabel(review, "Lights", inventory))
+        assertNull(checkNotNull(repo.lookupOpenLabel(repo.open(), "Lights", inventory)).reference)
+        assertArrayEquals(newer, file.readBytes())
+    }
+
     @Test fun `merge rename and removal each undo the entire affected set in order`() = runBlocking {
         val repo = seed(mapOf(id to linkedSetOf(
             OpenLabelDecision("Lights", "Lighting"), OpenLabelDecision("Mist", null), OpenLabelDecision("Set", "Stage"),

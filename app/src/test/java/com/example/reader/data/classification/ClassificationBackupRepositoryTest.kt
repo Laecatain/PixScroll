@@ -406,6 +406,29 @@ class ClassificationBackupRepositoryTest {
         assertTrue(target.state.value.matches(ClassificationStorage(targetFile).load()))
     }
 
+    @Test fun `restored decisions can inform a fresh visible review but never auto accept`() = runBlocking {
+        val (file, repo) = live()
+        ClassificationStorage(file).save(fullState())
+        val others = (2..3).map { VideoIdentity("k$it", stamp.copy(path = "/s$it/a.mp4")) }
+        val inventory = (listOf(id) + others).map { InventoryRow(it.mediaKey, it.stamp, true) }
+        val opened = checkNotNull(repo.openLabelReview(id, inventory))
+        val incoming = ClassificationState(
+            classifications = others.associate { it.mediaKey to row.copy(identity = it) },
+            openLabelDecisions = others.associateWith { setOf(OpenLabelDecision("Zed", "City")) },
+        )
+        val archive = archiveOf(incoming, "evidence")
+        val preview = repo.previewRestore(archive.inputStream(), password())
+        assertNull(checkNotNull(repo.lookupOpenLabel(opened, "Zed", inventory)).reference)
+        assertTrue(repo.applyRestore(preview))
+        val after = file.readBytes()
+        assertNull(repo.lookupOpenLabel(opened, "Zed", inventory))
+        val fresh = checkNotNull(repo.openLabelReview(id, inventory))
+        assertEquals("City", repo.lookupOpenLabel(fresh, "Zed", inventory)?.reference?.name)
+        assertNull(checkNotNull(repo.lookupOpenLabel(fresh, "Zed", inventory.dropLast(1))).reference)
+        assertTrue("Zed" in fresh.pending && fresh.accepted.isEmpty())
+        assertArrayEquals(after, file.readBytes())
+    }
+
     @Test fun `failed undo can retry and a successful undo invalidates restore preview`() = runBlocking {
         val (file, repo) = live()
         val initial = fullState()

@@ -3,7 +3,11 @@ package com.example.reader.data.classification
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal sealed interface OpenLabelAction {
-    class Review(val candidate: String, val acceptedName: String?) : OpenLabelAction
+    class Review(
+        val candidate: String,
+        val acceptedName: String?,
+        val lookup: OpenLabelLookup? = null,
+    ) : OpenLabelAction
     class Edit(val label: String, val newName: String?) : OpenLabelAction
     class Reopen(val candidate: String) : OpenLabelAction
     data object Undo : OpenLabelAction

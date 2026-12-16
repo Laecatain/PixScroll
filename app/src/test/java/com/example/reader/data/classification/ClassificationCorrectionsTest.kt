@@ -5,6 +5,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -64,6 +65,26 @@ class ClassificationCorrectionsTest {
         assertTrue(reopened.state.value.openLabelsFor(rotatedId).isEmpty())
         assertTrue(reopened.state.value.pendingOpenLabelsFor(rotatedId).isEmpty())
         assertTrue(reopened.state.value.openLabelsFor(id).isEmpty())
+    }
+
+    @Test fun `reference counts survive repeated import and unique migration but require current evidence`() = runBlocking {
+        val inventory = (1..3).map(::video)
+        val id = inventory.first().identity()!!
+        val repo = repository()
+        val input = report(*inventory.map { row(it, tags = tags("灯光")) }.toTypedArray())
+        repo.import(input, inventory)
+        for (source in inventory.drop(1)) assertTrue(repo.reviewOpenLabel(source.identity()!!, "灯光", "舞美"))
+        repeat(2) { repo.import(input, inventory) }
+        assertEquals(2, repo.state.value.openLabelReference(id, "灯光", inventory)?.count)
+        val rotated = inventory.dropLast(1) + inventory.last().copy(mediaKey = "new")
+        assertNull(repo.state.value.openLabelReference(id, "灯光", rotated))
+        repo.import(input, rotated)
+        assertEquals(2, repo.state.value.openLabelReference(id, "灯光", rotated)?.count)
+        repo.import(report(row(rotated.last(), tags = tags("其他"))), rotated)
+        val latest = ClassificationStorage(file).load()
+        assertNull(latest.openLabelReference(id, "灯光", rotated))
+        assertEquals(setOf("舞美"), latest.openLabelsFor(rotated.last().identity()!!))
+        assertEquals(setOf("灯光"), latest.pendingOpenLabelsFor(id))
     }
 
     @Test fun `v1 cannot distinguish a rejection from removing a previously accepted label`() = runBlocking {
