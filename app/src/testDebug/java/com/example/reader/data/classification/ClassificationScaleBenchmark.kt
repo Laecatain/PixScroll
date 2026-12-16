@@ -4,6 +4,7 @@ import com.example.reader.data.model.MediaItem
 import com.example.reader.ui.classification.filterClassificationRows
 import java.io.File
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -15,8 +16,9 @@ object ClassificationScaleBenchmark {
     @JvmStatic
     fun main(args: Array<String>) {
         val mode = args.single()
-        require(mode in setOf("10000", "50000", "near"))
-        val count = mode.toIntOrNull() ?: MAX_ROWS
+        require(mode in setOf("10000", "50000", "near", "restore10000", "restore50000", "edit10000", "edit50000"))
+        val localCount = if (mode.startsWith("restore")) mode.removePrefix("restore").toInt() else 0
+        val count = mode.removePrefix("edit").toIntOrNull() ?: MAX_ROWS
         val dir = Files.createTempDirectory("pixscroll-scale-").toFile()
         val source = File(dir, "source.json")
         val archive = File(dir, "archive.pxbackup")
@@ -24,18 +26,28 @@ object ClassificationScaleBenchmark {
         try {
             val storage = ClassificationStorage(source)
             storage.save(synthetic(count))
-            if (mode == "near") {
+            if (mode.startsWith("edit")) {
+                measureEdits(storage, count, source.length())
+                return
+            }
+            var padding = ""
+            if (mode == "near" || localCount > 0) {
                 // One extra byte per path in every table. Leave less than one row-set of headroom.
                 val paths = count + count / 5 + count / 10 + count / 20
-                val padding = (ClassificationBackupFormat.MAX_PLAIN_BYTES - source.length()).toInt() / paths
-                storage.save(synthetic(count, "x".repeat(padding)))
+                padding = "x".repeat((ClassificationBackupFormat.MAX_PLAIN_BYTES - source.length()).toInt() / paths)
+                storage.save(synthetic(count, padding))
                 check(source.length() in 31L * 1024 * 1024..ClassificationBackupFormat.MAX_PLAIN_BYTES.toLong())
             }
             println("case=$mode bytes=${source.length()} heapMaxMiB=${Runtime.getRuntime().maxMemory() shr 20}")
-            if (mode != "near") measureLibrary(storage, count)
+            if (mode.toIntOrNull() != null) measureLibrary(storage, count)
             export(storage, archive)
             check(archive.length() == source.length() + ClassificationBackupFormat.HEADER_BYTES + ClassificationBackupFormat.TAG_BYTES)
-            restore(archive, target, count)
+            if (localCount > 0) {
+                ClassificationStorage(target).save(synthetic(localCount, padding, local = true, omitLast = localCount == count))
+            }
+            restore(archive, target, count, localCount)
+            // Independently build the exact expected file, retaining the local order conflict.
+            if (localCount > 0) storage.save(synthetic(count, padding, local = true))
             check(source.length() == target.length())
             source.inputStream().use { a ->
                 java.io.DataInputStream(target.inputStream()).use { b ->
@@ -55,7 +67,9 @@ object ClassificationScaleBenchmark {
         }
     }
 
-    private fun synthetic(count: Int, padding: String = ""): ClassificationState {
+    private fun synthetic(
+        count: Int, padding: String = "", local: Boolean = false, omitLast: Boolean = false,
+    ): ClassificationState {
         val videos = linkedMapOf<String, VideoClassification>()
         val exclusions = linkedMapOf<VideoIdentity, Set<ClassificationLabel>>()
         val overrides = linkedMapOf<VideoIdentity, Set<PersonGroup>>()
@@ -65,10 +79,12 @@ object ClassificationScaleBenchmark {
             val stamp = VideoStamp(name, "/synthetic/${padding}dir/$name", 100, i.toLong())
             val id = InventoryRow("test:$i", stamp, true).identity()!!
             val groups = if (i % 4 == 0) setOf(group) else emptySet()
-            videos[id.mediaKey] = VideoClassification(id, setOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL), groups)
+            val labels = if (local && i == 1) setOf(ClassificationLabel.TRAVEL, ClassificationLabel.HD)
+                else setOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL)
+            videos[id.mediaKey] = VideoClassification(id, labels, groups)
             if (i % 10 == 0) exclusions[id] = setOf(ClassificationLabel.HD)
             if (i % 20 == 0) overrides[id] = emptySet()
-            if (i % 5 == 0) decisions[id] = setOf(
+            if (i % 5 == 0 && !(omitLast && i == count)) decisions[id] = setOf(
                 OpenLabelDecision("Sky", "Blue"), OpenLabelDecision("Lake", "Water"), OpenLabelDecision("Fog", null),
             )
         }
@@ -76,6 +92,22 @@ object ClassificationScaleBenchmark {
     }
 
     private val group = PersonGroup(UUID(0, 1), "face-group-0001")
+
+    private fun measureEdits(storage: ClassificationStorage, count: Int, bytes: Long) = runBlocking {
+        val repo = ClassificationRepository(storage)
+        repo.load()
+        val first = repo.state.value.classifications.getValue("test:1").identity
+        val samples = mutableListOf<Long>()
+        repeat(24) { i ->
+            val exclude = i % 2 == 0
+            val elapsed = measureNanoTime { repo.setExcluded(first, ClassificationLabel.HD, exclude) }
+            check((first in repo.state.value.corrections) == exclude)
+            if (i >= 4) samples.add(elapsed)
+        }
+        check(synthetic(count).matches(storage.load()))
+        samples.sort()
+        println("json rows=$count bytes=$bytes medianMs=${(samples[9] + samples[10]) / 2e6} p95Ms=${samples[18] / 1e6}")
+    }
 
     private fun measureLibrary(storage: ClassificationStorage, count: Int) {
         val state = storage.load()
@@ -146,12 +178,37 @@ object ClassificationScaleBenchmark {
         }
     }
 
-    private fun restore(archive: File, target: File, count: Int) = runBlocking {
+    private fun digest(file: File): ByteArray {
+        val hash = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                hash.update(buffer, 0, read)
+            }
+        }
+        return hash.digest()
+    }
+
+    private fun restore(archive: File, target: File, count: Int, localCount: Int) = runBlocking {
         val repo = ClassificationRepository(ClassificationStorage(target))
+        val before = if (localCount > 0) {
+            repo.load()
+            digest(target)
+        } else null
+        val original = repo.state.value
         val preview = sample("preview") {
             archive.inputStream().use { repo.previewRestore(it, "synthetic-only".toCharArray()) }
         }
-        check(preview.videoCount == count && !target.exists())
+        check(preview.videoCount == count && repo.state.value === original)
+        if (before == null) check(!target.exists()) else {
+            check(before.contentEquals(digest(target)))
+            val added = if (localCount == count) 1 else (count - localCount) * 27 / 20
+            check(preview.addedCount == added && preview.conflictCount == 1)
+            check(preview.unchangedCount == count * 27 / 20 - added - 1)
+            println("added=$added unchanged=${preview.unchangedCount} conflicts=${preview.conflictCount}")
+        }
         check(sample("commit") { repo.applyRestore(preview) })
     }
 
