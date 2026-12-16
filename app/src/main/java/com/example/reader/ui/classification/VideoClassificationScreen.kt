@@ -428,7 +428,16 @@ fun VideoClassificationScreen(
                     items(saved.pendingOpenLabelsFor(item).sorted()) { label ->
                         Row {
                             TextButton(enabled = !busy, onClick = { editingOpen = label; openName = label; editingAccepted = false }) { Text("审核：$label") }
-                            TextButton(enabled = !busy, onClick = { runOperation { repository.reviewOpenLabel(item, label, null) } }) { Text("拒绝") }
+                            TextButton(enabled = !busy, onClick = {
+                                runOperation {
+                                    if (repository.reviewOpenLabel(item, label, null) &&
+                                        !editingAccepted && editingOpen == label
+                                    ) {
+                                        editingOpen = null
+                                        openName = ""
+                                    }
+                                }
+                            }) { Text("拒绝") }
                         }
                     }
                     items(saved.openLabelsFor(item).sorted()) { label ->

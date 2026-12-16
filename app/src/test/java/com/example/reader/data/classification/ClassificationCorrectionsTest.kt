@@ -65,6 +65,25 @@ class ClassificationCorrectionsTest {
         assertTrue(reopened.state.value.openLabelsFor(id).isEmpty())
     }
 
+    @Test fun `stale review cannot rename or remove an accepted label with the same name`() = runBlocking {
+        val video = video(1)
+        val id = video.identity()!!
+        val repo = repository()
+        repo.import(report(row(video, tags = tags("Sky", "Lake"))), listOf(video))
+        assertTrue(repo.reviewOpenLabel(id, "Sky", "LAKE"))
+        assertTrue(repo.reviewOpenLabel(id, "Lake", null))
+        val before = file.readText()
+
+        assertFalse(repo.reviewOpenLabel(id, "Lake", "Mountain"))
+        assertFalse(repo.reviewOpenLabel(id, "Lake", null))
+        assertEquals(before, file.readText())
+        val reopened = repository().also { it.load() }
+        assertEquals(setOf("LAKE"), reopened.state.value.openLabelsFor(id))
+        assertTrue(reopened.state.value.pendingOpenLabelsFor(id).isEmpty())
+        assertTrue(reopened.reviewOpenLabel(id, "LAKE", "Mountain", acceptedOnly = true))
+        assertEquals(setOf("Mountain"), reopened.state.value.openLabelsFor(id))
+    }
+
     @Test fun `invalid open tag array or evidence is rejected without using forged local group IDs`() {
         val video = video(1)
         val malformed = listOf(

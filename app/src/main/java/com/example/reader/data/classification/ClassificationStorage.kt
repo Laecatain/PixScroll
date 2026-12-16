@@ -119,6 +119,8 @@ private fun Writer.jsonGroup(group: PersonGroup) {
 private fun readState(input: InputStream): ClassificationState {
     val json = ClassificationJson(input)
     var version: Long? = null
+    var hasImports = false
+    var hasCorrections = false
     val classifications = linkedMapOf<String, VideoClassification>()
     val corrections = linkedMapOf<VideoIdentity, Set<ClassificationLabel>>()
     val personCorrections = linkedMapOf<VideoIdentity, Set<PersonGroup>>()
@@ -126,13 +128,19 @@ private fun readState(input: InputStream): ClassificationState {
     json.obj { field ->
         when (field) {
             "schemaVersion" -> version = json.long()
-            "classifications" -> json.array(MAX_ROWS) {
-                val entry = json.savedEntry(allowGroups = true)
-                requireJson(classifications.put(entry.identity.mediaKey, entry) == null)
+            "classifications" -> {
+                hasImports = true
+                json.array(MAX_ROWS) {
+                    val entry = json.savedEntry(allowGroups = true)
+                    requireJson(classifications.put(entry.identity.mediaKey, entry) == null)
+                }
             }
-            "corrections" -> json.array(MAX_ROWS) {
-                val entry = json.savedEntry(allowGroups = false)
-                requireJson(entry.labels.isNotEmpty() && corrections.put(entry.identity, entry.labels) == null)
+            "corrections" -> {
+                hasCorrections = true
+                json.array(MAX_ROWS) {
+                    val entry = json.savedEntry(allowGroups = false)
+                    requireJson(entry.labels.isNotEmpty() && corrections.put(entry.identity, entry.labels) == null)
+                }
             }
             "personCorrections" -> json.array(MAX_ROWS) {
                 val identity = IdentityFields()
@@ -164,6 +172,8 @@ private fun readState(input: InputStream): ClassificationState {
     }
     json.finish()
     if (version != 1L) invalidClassification("Unsupported saved classification schema version")
+    // Every v1 writer emits both arrays, even when empty. Only a missing file starts a new store.
+    if (!hasImports || !hasCorrections) invalidClassification("Incomplete saved classification data")
     return ClassificationState(classifications, corrections, personCorrections, openLabelDecisions)
 }
 

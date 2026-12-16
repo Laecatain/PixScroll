@@ -222,7 +222,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
         }
     }
 
-    /** Accept or dismiss a pending suggestion, or edit an accepted label if there is no pending match. */
+    /** A stale review must never fall back to editing an accepted label with the same name. */
     suspend fun reviewOpenLabel(item: MediaItem, candidate: String, acceptedName: String?): Boolean =
         item.videoIdentity()?.let { reviewOpenLabel(it, candidate, acceptedName) } ?: false
 
@@ -240,9 +240,9 @@ class ClassificationRepository internal constructor(private val storage: Classif
         val normalized = acceptedName?.let { normalizeOpenLabel(it) ?: return false }
         return editState { current ->
             val prior = current.openLabelDecisions[identity].orEmpty()
-            val pending = if (acceptedOnly) null else current.pendingOpenLabelsFor(identity)
-                .firstOrNull { openLabelKey(it) == key }
-            val edits = if (pending != null) {
+            val edits = if (!acceptedOnly) {
+                val pending = current.pendingOpenLabelsFor(identity)
+                    .firstOrNull { openLabelKey(it) == key } ?: return@editState null
                 if (prior.size >= MAX_OPEN_LABEL_DECISIONS) throw ClassificationCapacityException(ClassificationLimit.DECISIONS)
                 prior + OpenLabelDecision(pending, normalized)
             } else {

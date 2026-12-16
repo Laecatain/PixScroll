@@ -75,6 +75,45 @@ class ClassificationBackupRepositoryTest {
         return output.toByteArray()
     }
 
+    @Test fun `incomplete live v1 cannot be loaded exported or changed by restore or edits`() {
+        val archive = runBlocking { archiveOf(fullState(), "valid") }
+        val (file, repo) = live()
+        val initial = repo.state.value
+        for (json in listOf(
+            """{"schemaVersion":1}""",
+            """{"schemaVersion":1,"results":[]}""",
+            """{"schemaVersion":1,"classifications":[]}""",
+            """{"schemaVersion":1,"corrections":[],"personCorrections":[]}""",
+        )) {
+            file.writeText(json)
+            assertThrows(ClassificationFormatException::class.java) { runBlocking { repo.load() } }
+            val output = ByteArrayOutputStream()
+            val exportKey = password()
+            assertThrows(ClassificationFormatException::class.java) {
+                runBlocking { repo.exportBackup(output, exportKey) }
+            }
+            assertWiped(exportKey)
+            assertEquals(0, output.size())
+            val restoreKey = password()
+            assertThrows(ClassificationFormatException::class.java) {
+                runPreview(repo, archive.inputStream(), restoreKey)
+            }
+            assertWiped(restoreKey)
+            assertThrows(ClassificationFormatException::class.java) {
+                runBlocking { repo.setExcluded(id, ClassificationLabel.HD, true) }
+            }
+            assertSame(initial, repo.state.value)
+            assertArrayEquals(json.toByteArray(), file.readBytes())
+        }
+        // Both empty tables are valid, regardless of field order.
+        file.writeText("""{"corrections":[],"schemaVersion":1,"classifications":[]}""")
+        assertTrue(ClassificationState().matches(ClassificationStorage(file).load()))
+        // A failed read must leave the same repository able to load a repaired file.
+        ClassificationStorage(file).save(fullState())
+        runBlocking { repo.load() }
+        assertTrue(fullState().matches(repo.state.value))
+    }
+
     @Test fun `round trip keeps every table orphan and explicit empty and leaves streams to caller`() = runBlocking {
         val backup = fullState()
         val sourceFile = File(temp.root, "source.json").canonicalFile
