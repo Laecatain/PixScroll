@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "classifierVersion": "rules-v3",
+  "classifierVersion": "rules-v4",
   "results": [
     {
       "mediaKey": "content://media/1",
@@ -68,7 +68,7 @@
         }
       ],
       "status": "AUTO",
-      "classifierVersion": "rules-v3"
+      "classifierVersion": "rules-v4"
     },
     {
       "mediaKey": "content://media/2",
@@ -127,7 +127,7 @@
         }
       ],
       "status": "REVIEW",
-      "classifierVersion": "rules-v3"
+      "classifierVersion": "rules-v4"
     },
     {
       "mediaKey": "content://media/3",
@@ -148,7 +148,7 @@
         }
       ],
       "status": "REVIEW",
-      "classifierVersion": "rules-v3"
+      "classifierVersion": "rules-v4"
     }
   ]
 }

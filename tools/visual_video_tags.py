@@ -64,13 +64,18 @@ CORE_TAGS = {key: TAGS[key] for key in ('ANIMATED_FRAME', 'GAME_HUD', 'ILLUSTRAT
 
 
 def open_name(value):
-    if not isinstance(value, str):
+    # Follow Android normalizeOpenLabel before counting a vote or reusing it.
+    # Reject lone surrogates before measuring UTF-16 lengths.
+    if (not isinstance(value, str) or len(value) > 256
+            or any(category(ch) in ('Cc', 'Cf', 'Cs') for ch in value)
+            or len(value.encode('utf-16-le')) > 2 * 256):
         return None
     value = normalize('NFKC', value)
-    if any(category(ch)[0] not in 'LMN' and ch not in ' -' for ch in value):
+    if any(category(ch)[0] not in 'LMN' and category(ch) != 'Zs' and ch != '-' for ch in value):
         return None
     value = ' '.join(value.split())
-    if len(value) > 32 or len(value.split()) > 4 or not any(category(ch).startswith('L') for ch in value):
+    if (not value or category(value[0])[0] not in 'LN' or len(value.encode('utf-16-le')) > 2 * 32
+            or len(value.split()) > 4 or not any(category(ch).startswith('L') for ch in value)):
         return None
     if value.casefold() in {v.casefold() for v in CORE_TAGS.values()}:
         return None
@@ -80,12 +85,18 @@ def open_name(value):
 def accepted_tags(data):
     if not isinstance(data, dict) or not isinstance(data.get('tags'), list) or not isinstance(data.get('openTags', []), list):
         raise ValueError('invalid visual tag response')
+    fixed = {tag for tag in data['tags'] if isinstance(tag, str) and tag in CORE_TAGS}
+    proposed = data.get('openTags', [])
     candidates = {}
-    for raw in data.get('openTags', [])[:5]:
+    for raw in proposed[:5]:
         name = open_name(raw)
         if name:
             candidates.setdefault(name.lower(), name)
-    return {tag for tag in data['tags'] if isinstance(tag, str) and tag in CORE_TAGS}, tuple(candidates.values())
+    # An empty vote is valid only if the model actually abstained. A failed
+    # frame must not turn into a complete, reusable analysis of the video.
+    if (data['tags'] or proposed) and not fixed and not candidates:
+        raise ValueError('invalid visual tag response')
+    return fixed, tuple(candidates.values())
 
 
 class LocalVisualTagger:
@@ -140,4 +151,9 @@ class LocalVisualTagger:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
             raise ValueError("local model did not return a tag object")
-        return accepted_tags(parse_json_bytes(content.encode("utf-8")))
+        data = parse_json_bytes(content.encode("utf-8"))
+        # Both arrays are required by the live request schema. A missing
+        # openTags array must not be taken as an explicit empty response.
+        if not isinstance(data, dict) or 'openTags' not in data:
+            raise ValueError('invalid visual tag response')
+        return accepted_tags(data)

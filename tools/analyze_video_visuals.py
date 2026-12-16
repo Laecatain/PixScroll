@@ -17,6 +17,8 @@ else:
     from video_manifest_io import MAX_JSON_BYTES, digest_field, read_json, validate_rows
     from visual_video_tags import LocalVisualTagger, CORE_TAGS as TAGS, open_name, sample_frames
 
+# v2 could cache all-invalid model responses as successful empty votes.
+VISUAL_PIPELINE_VERSION = 3
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".3gp", ".flv", ".wmv", ".mpg", ".mpeg"}
 
 
@@ -159,7 +161,8 @@ def cached_analysis(value, frames, *, adaptive=False):
 
 def incremental(work, previous, config, analyze_pending):
     old = {}
-    if previous is not None and previous.get('incrementalConfig') == config:
+    if (previous is not None and previous.get('incrementalConfig') == config
+            and previous.get('visualPipelineVersion') == config.get('pipeline')):
         previous_rows = previous.get('results')
         validate_rows(previous_rows, 'previous results', limit=50)
         for row in previous_rows:
@@ -243,7 +246,8 @@ def main():
 
             config = None
             if extractor is None and isinstance(tagger.digest, str) and tagger.digest:
-                config = {'model': args.model, 'digest': tagger.digest, 'frames': args.frames, 'pipeline': 2}
+                config = {'model': args.model, 'digest': tagger.digest, 'frames': args.frames,
+                          'pipeline': VISUAL_PIPELINE_VERSION}
                 if args.adaptive:
                     config['sampling'] = 'adaptive-v1'
             if (args.previous or args.queue) and config is None:
@@ -264,7 +268,7 @@ def main():
         except cv2.error as exc:
             raise ValueError("OpenCV could not decode or analyze a sampled frame") from exc
         report = {"schemaVersion": 1, "classifierVersion": CLASSIFIER_VERSION,
-                  "visualModel": args.model, "visualPipelineVersion": 2, "results": results}
+                  "visualModel": args.model, "visualPipelineVersion": VISUAL_PIPELINE_VERSION, "results": results}
         if config is not None:
             report['incrementalConfig'] = config
         if extractor is not None:

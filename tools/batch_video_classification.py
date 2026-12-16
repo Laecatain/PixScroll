@@ -84,10 +84,10 @@ def visual_rows(args, videos, header, states):
         plan(start, claimed)
     import cv2
     tagger = visual.LocalVisualTagger(cv2, args.model, args.port)
-    config = dict(model=args.model, digest=tagger.digest, frames=args.frames, pipeline=2)
+    config = dict(model=args.model, digest=tagger.digest, frames=args.frames, pipeline=visual.VISUAL_PIPELINE_VERSION)
     if args.adaptive:
         config['sampling'] = 'adaptive-v1'
-    header.update(visualModel=args.model, visualPipelineVersion=2, incrementalConfig=config)
+    header.update(visualModel=args.model, visualPipelineVersion=visual.VISUAL_PIPELINE_VERSION, incrementalConfig=config)
     sampler = visual.adaptive_frames if args.adaptive else visual.sample_frames
 
     def pending(items):

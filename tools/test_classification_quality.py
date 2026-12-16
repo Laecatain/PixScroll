@@ -1,6 +1,5 @@
 """Synthetic diagnostics only. No video, model, phone or network is involved."""
 from pathlib import Path
-import re
 import unittest
 
 from tools.analyze_video_visuals import analyze
@@ -46,16 +45,9 @@ RULE_CASES = {
 }
 
 
-def alternative(text):
-    """Test-only spelling experiment. Never rewrite a manifest or match across directories."""
-    text = re.sub(r'(?<![a-z0-9])live[ ._-]+action(?![a-z0-9])', 'live action', text, flags=re.I)
-    return re.sub(r'(?<![a-z0-9])screen[ ._-]*recording(?![a-z0-9])', 'screen_record', text, flags=re.I)
-
-
-def score(cases, transform=lambda value: value):
+def score(cases):
     exact = extra = missing = 0
-    for filename, truth in cases:
-        path = transform(filename)
+    for path, truth in cases:
         result = classify(dict(name=path.split('/')[-1], path=path))
         actual = {label['id'] for label in result['labels']} - {'UNKNOWN'}
         expected = set(truth.split())
@@ -103,8 +95,11 @@ def report():
 
 class ClassificationQualityTest(unittest.TestCase):
     def test_rule_diagnostics(self):
-        # Keep the controls exact. The two stress groups may improve without breaking this test.
-        self.assertEqual(score(RULE_CASES['control']), (8, 0, 0))
+        for group, cases in RULE_CASES.items():
+            result = score(cases)
+            print(f'quality {group} (exact, extra, missing): {result}')
+            if group != 'context':
+                self.assertEqual(result, (len(cases), 0, 0), group)
         for case in RULE_CASES['context']:
             # Known false positives may disappear, but protect each correct label individually.
             limit = 0 if case[0] in ('机甲战斗.mp4', 'Cosplay_旅行.mp4') else 1
@@ -112,15 +107,27 @@ class ClassificationQualityTest(unittest.TestCase):
                 _, extra, missing = score([case])
                 self.assertEqual(missing, 0)
                 self.assertLessEqual(extra, limit)
-        for group, cases in RULE_CASES.items():
-            with self.subTest(group=group):
-                baseline = score(cases)
-                trial = score(cases, alternative)
-                print(f'quality {group} (exact, extra, missing): current={baseline} spelling_trial={trial}')
-                if group == 'separators':
-                    self.assertEqual(trial, (8, 0, 0))
-                else:
-                    self.assertEqual(trial, baseline)
+
+    def test_compound_boundaries_preserve_identity_and_independent_action(self):
+        for path, truth in (
+            ('LiveAction.mp4', {'LIVE_ACTION'}),
+            ('Live.-_Action_action.mp4', {'LIVE_ACTION', 'ACTION'}),
+            ('/Live-Action/action.mp4', {'LIVE_ACTION', 'ACTION'}),
+            ('Screen Record.mp4', {'SCREEN_RECORDING', 'SCREEN_CAPTURE'}),
+            ('/Screen.Recording/动画.mp4', {'SCREEN_RECORDING', 'SCREEN_CAPTURE', 'ANIMATION'}),
+            ('olive-action.mp4', {'ACTION'}),
+            ('live-actions.mp4', {'UNKNOWN'}),
+            ('sunscreen_recording.mp4', {'UNKNOWN'}),
+            ('screen-recording2.mp4', {'UNKNOWN'}),
+            ('/Screen/Recording.mp4', {'UNKNOWN'}),
+            (r'live\action.mp4', {'ACTION'}),
+        ):
+            with self.subTest(path=path):
+                name = path.split('/')[-1]
+                row = classify(dict(name=name, folderPath=path, mediaKey='original'))
+                self.assertEqual(truth, {label['id'] for label in row['labels']})
+                self.assertEqual((name, path, 'original'), (row['name'], row['path'], row['mediaKey']))
+        self.assertEqual('UNKNOWN', classify(dict(name='screen', path='recording'))['primaryLabel'])
 
     def test_visual_frame_consistency(self):
         def check(visual):

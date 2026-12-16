@@ -20,7 +20,12 @@ if __package__:
 else:
     from video_manifest_io import MAX_JSON_BYTES, media_key, read_json, validate_rows
 
-CLASSIFIER_VERSION = "rules-v3"
+CLASSIFIER_VERSION = "rules-v4"
+
+# Match only these compounds within one path component. Keep the original
+# identity fields untouched and leave unrelated occurrences of "action" alone.
+LIVE_ACTION = re.compile(r"(?<![a-z0-9])live[ ._-]*action(?![a-z0-9])")
+SCREEN_RECORD = re.compile(r"(?<![a-z0-9])screen[ ._-]*record(?:ing)?(?![a-z0-9])")
 
 RULES = {
     "content_form": [
@@ -113,8 +118,9 @@ def classify(video: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{field} must be a non-negative integer")
     name = normalize(video.get("name"))
     path = normalize(video.get("path") or video.get("folderPath"))
-    fields = (name, path)
-    topic_fields = tuple(re.sub(r"(?<![a-z0-9])live action(?![a-z0-9])", " / ", field) for field in fields)
+    fields = tuple(SCREEN_RECORD.sub("screen_record", LIVE_ACTION.sub("live action", field))
+                   for field in (name, path))
+    topic_fields = tuple(LIVE_ACTION.sub(" / ", field) for field in fields)
     labels: list[dict[str, Any]] = []
 
     for dimension, rules in RULES.items():

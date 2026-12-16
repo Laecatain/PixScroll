@@ -3,13 +3,37 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from tools.analyze_video_visuals import analyze, main, plan
+from tools.analyze_video_visuals import analyze, cached_analysis, main, plan
 from tools.preview_video_classification_import import preview
 from tools.visual_face_groups import group_faces
 from tools.visual_video_tags import LocalVisualTagger, accepted_tags, frame_positions, sample_frames
 
 
 class VisualExperimentTest(unittest.TestCase):
+    def test_explicit_empty_and_mixed_replies_are_distinct_from_all_invalid(self):
+        self.assertEqual(accepted_tags(dict(tags=[], openTags=[])), (set(), ()))
+        self.assertEqual(accepted_tags(dict(tags=['GAME_HUD'], openTags=[None])), ({'GAME_HUD'}, ()))
+        self.assertEqual(accepted_tags(dict(tags=['UNKNOWN'], openTags=['纸伞'])), (set(), ('纸伞',)))
+        for reply in (dict(tags=['PRIVATE_INVALID']), dict(tags=[None, 42], openTags=[]),
+                      dict(tags=[], openTags=['<invalid>', '123', '游戏界面']),
+                      dict(tags=['STAGE'], openTags=[' '])):
+            with self.subTest(reply=reply), self.assertRaisesRegex(ValueError, '^invalid visual tag response$'):
+                accepted_tags(reply)
+
+    def test_unusable_android_candidates_do_not_become_empty_successes(self):
+        # Supplementary CJK letters occupy two UTF-16 code units each on Android.
+        letter = '\U00020000'
+        for invalid in ('- 纸伞', ' \u0301a', letter * 17, 'a\u200db', 'a\tb', '\ud800', ' ' * 256 + 'a'):
+            with self.subTest(value=ascii(invalid)):
+                with self.assertRaises(ValueError):
+                    accepted_tags(dict(tags=[], openTags=[invalid]))
+                self.assertEqual(accepted_tags(dict(tags=[], openTags=[invalid, '纸伞'])), (set(), ('纸伞',)))
+                cached = dict(status='ANALYZED', sampledFrames=1, requestedFrames=1, tags=[],
+                              openTags=[dict(name=invalid, supportFrames=1)])
+                self.assertIsNone(cached_analysis(cached, 1))
+        self.assertEqual(accepted_tags(dict(tags=[], openTags=[letter * 16, ' ３Ｄ　纸伞 '])),
+                         (set(), (letter * 16, '3D 纸伞')))
+
     def test_tag_allowlist_and_sampling(self):
         self.assertEqual(accepted_tags({'tags': ['STAGE', 'ANIMATED_FRAME', 1], 'openTags': ['纸伞', '纸伞', '<姓名>']}), ({'ANIMATED_FRAME'}, ('纸伞',)))
         self.assertEqual(frame_positions(100, 3), [25, 50, 75])
@@ -51,6 +75,21 @@ class VisualExperimentTest(unittest.TestCase):
         path, body = request.call_args.args
         self.assertEqual(path, '/api/chat')
         self.assertEqual(body['messages'][0]['images'], ['ZnJhbWU='])
+
+    def test_incomplete_model_response_is_not_an_empty_vote(self):
+        from unittest.mock import Mock
+        cv = Mock()
+        cv.imencode.return_value = True, Mock()
+        cv.imencode.return_value[1].tobytes.return_value = b'frame'
+        with patch.object(LocalVisualTagger, 'request', side_effect=[
+            {'models': [{'name': 'sample:latest'}]},
+            {'message': {'content': '{"tags":[]}'}},
+            {'message': {'content': '{"tags":[],"openTags":[]}'}},
+        ]):
+            tagger = LocalVisualTagger(cv, 'sample:latest')
+            with self.assertRaisesRegex(ValueError, 'invalid visual tag response'):
+                tagger.tags(object())
+            self.assertEqual(tagger.tags(object()), (set(), ()))
 
     def test_only_selected_local_paths(self):
         root = Path.cwd().resolve()

@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from tools import analyze_video_visuals as cli
 from tools.test_adaptive_frames import Capture, fake_cv
+from tools.visual_video_tags import accepted_tags
 
 
 class QueueCliTest(unittest.TestCase):
@@ -55,6 +56,47 @@ class QueueCliTest(unittest.TestCase):
             self.assertNotIn('sampling', default['incrementalConfig'])
             self.assertEqual(3, default['results'][0]['visualAnalysis']['requestedFrames'])
             self.assertEqual(2, fixed.call_count)
+
+    def test_invalid_frame_aborts_video_and_only_failed_item_retries(self):
+        def respond(frame):
+            return accepted_tags(dict(tags=frame, openTags=[]))
+
+        self.tagger.tags.side_effect = respond
+        with patch.object(cli, 'sample_frames', side_effect=[
+            [['GAME_HUD'], ['PRIVATE_INVALID'], []], [[], [], []],
+        ]):
+            first = self.invoke('first.json', *self.queue)
+        self.assertEqual(['b.mp4'], [r['mediaKey'] for r in first['results']])
+        self.assertEqual([], first['results'][0]['visualAnalysis']['tags'])
+        self.assertIn('failed=1', self.log.getvalue())
+        self.assertNotIn('PRIVATE_INVALID', self.log.getvalue())
+        self.assertNotIn(b'PRIVATE_INVALID', (self.root / 'progress.db').read_bytes())
+        with patch.object(cli, 'sample_frames', return_value=[['GAME_HUD'], [], []]) as sampler:
+            retry = self.invoke('retry.json', *self.queue)
+            self.assertEqual(retry, self.invoke('resume.json', *self.queue))
+            sampler.assert_called_once()
+        self.assertEqual(['a.mp4', 'b.mp4'], [r['mediaKey'] for r in retry['results']])
+        self.assertEqual('GAME_HUD', retry['results'][0]['visualAnalysis']['tags'][0]['id'])
+        self.assertEqual(first['results'][0], retry['results'][1])
+
+    def test_previous_ignores_old_empty_results_and_reuses_new_ones(self):
+        self.tagger.tags.return_value = (set(), ())
+        with patch.object(cli, 'sample_frames', return_value=[1, 2, 3]) as sampler:
+            old = self.invoke('initial.json')
+            old['incrementalConfig']['pipeline'] = old['visualPipelineVersion'] = 2
+            previous = self.root / 'old.json'
+            previous.write_text(json.dumps(old), encoding='utf-8')
+            sampler.reset_mock()
+            fresh = self.invoke('fresh.json', '--previous', str(previous))
+            self.assertEqual(2, sampler.call_count)
+            self.assertEqual(3, fresh['visualPipelineVersion'])
+            self.assertEqual(3, fresh['incrementalConfig']['pipeline'])
+            self.assertEqual(fresh, self.invoke('again.json', '--previous', str(self.root / 'fresh.json')))
+            self.assertEqual(2, sampler.call_count)
+            inconsistent = self.root / 'inconsistent.json'
+            inconsistent.write_text(json.dumps(dict(fresh, visualPipelineVersion=2)), encoding='utf-8')
+            self.assertEqual(fresh, self.invoke('rechecked.json', '--previous', str(inconsistent)))
+            self.assertEqual(4, sampler.call_count)
 
     def test_bad_digest_isolated_and_all_fail_no_report(self):
         (self.root / 'a.mp4').write_bytes(b'xxxxx')
