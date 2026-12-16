@@ -23,10 +23,95 @@ class ClassificationRepository internal constructor(private val storage: Classif
     val state: StateFlow<ClassificationState> = mutableState.asStateFlow()
     private val mutex = Mutex()
     private val previewOwner = Any()
+    private val restoreOwner = Any()
+    private var revision = 0L
     @Volatile private var loaded = false
 
     /** Use one repository instance per process. Explicit load is idempotent; writes also load first. */
     suspend fun load() = withContext(Dispatchers.IO) { mutex.withLock { loadLocked() } }
+
+    /**
+     * Encrypt a frozen snapshot of the canonical v1 JSON store. The caller owns [output];
+     * it is not closed. Validation happens before writing, but a write failure or
+     * cancellation can leave a partial stream, so callers must stage before publishing it.
+     */
+    internal suspend fun exportBackup(output: OutputStream, password: CharArray): Unit =
+        ClassificationBackupFormat.withPasswordSuspending(password) { cipher ->
+            withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                val snapshot = mutex.withLock {
+                    loadLocked()
+                    state.value
+                }
+                context.ensureActive()
+                cipher.encrypt(snapshot, output) { context.ensureActive() }
+            }
+        }
+
+    /**
+     * Authenticate, strictly decode and plan an add-only restore without writing storage,
+     * changing state or even publishing a cold load. [input] is not closed. The returned
+     * preview is bound to this repository's current revision and state.
+     */
+    internal suspend fun previewRestore(
+        input: InputStream,
+        password: CharArray,
+    ): ClassificationRestorePreview = ClassificationBackupFormat.withPasswordSuspending(password) { cipher ->
+        withContext(Dispatchers.IO) {
+            val context = currentCoroutineContext()
+            val backup = cipher.decryptState(input) { context.ensureActive() }
+            context.ensureActive()
+            // Read a cold snapshot without publishing it. Mutation checks use the same lock.
+            val snapshot = mutex.withLock {
+                (if (loaded) state.value else storage.load()) to revision
+            }
+            val current = snapshot.first
+            val sourceRevision = snapshot.second
+            context.ensureActive()
+            val plan = planClassificationRestore(current, backup)
+            context.ensureActive()
+            checkClassificationCapacity(plan.state)
+            ClassificationRestorePreview(
+                owner = restoreOwner,
+                base = current,
+                merged = if (plan.addedCount == 0) current else plan.state,
+                revision = sourceRevision,
+                videoCount = backup.classifications.size,
+                correctionCount = backup.corrections.size,
+                personCorrectionCount = backup.personCorrections.size,
+                decisionCount = backup.openLabelDecisions.size,
+                addedCount = plan.addedCount,
+                conflictCount = plan.conflictCount,
+                unchangedCount = plan.unchangedCount,
+            )
+        }
+    }
+
+    /**
+     * Save the exact plan confirmed by [preview]. Returns false for a foreign repository,
+     * a stale preview, or a confirmation with no additions. Capacity failures throw the
+     * existing [ClassificationCapacityException]. The previous file and state are kept
+     * if the atomic save fails, and the plan is never applied before it succeeds.
+     */
+    internal suspend fun applyRestore(preview: ClassificationRestorePreview): Boolean {
+        if (preview.owner !== restoreOwner || preview.addedCount == 0) return false
+        return withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            mutex.withLock {
+                currentCoroutineContext().ensureActive()
+                loadLocked()
+                if (preview.revision != revision || !state.value.matches(preview.base)) return@withLock false
+                currentCoroutineContext().ensureActive()
+                checkClassificationCapacity(preview.merged)
+                currentCoroutineContext().ensureActive()
+                // Save and in-memory publication are synchronous with no suspension between them.
+                storage.save(preview.merged)
+                mutableState.value = preview.merged
+                revision++
+                true
+            }
+        }
+    }
 
     /** The caller owns the stream. Only videos with verifiable path, name, size, mtime and URI are exported. */
     suspend fun exportInventory(output: OutputStream, inventory: List<MediaItem>): Int = withContext(Dispatchers.IO) {
@@ -187,6 +272,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
                 storage.save(empty)
                 mutableState.value = empty
                 loaded = true
+                revision++
             } else {
                 loadLocked()
                 updateLocked(state.value.updated(classifications = emptyMap()))
@@ -301,5 +387,6 @@ class ClassificationRepository internal constructor(private val storage: Classif
         ) return
         storage.save(next)
         mutableState.value = next
+        revision++
     }
 }

@@ -1,5 +1,6 @@
 package com.example.reader.data.classification
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -42,6 +43,13 @@ internal fun checkClassificationCapacity(state: ClassificationState) {
         override fun write(value: Int) = Unit
         override fun write(bytes: ByteArray, offset: Int, length: Int) = Unit
     }, state)
+}
+
+/** Canonical v1 bytes, bounded by the same writer limits as the live store. Never persisting a copy. */
+internal fun encodeClassificationState(state: ClassificationState): ByteArray {
+    val output = ByteArrayOutputStream()
+    writeState(output, state)
+    return output.toByteArray()
 }
 
 private fun writeState(output: OutputStream, state: ClassificationState) {

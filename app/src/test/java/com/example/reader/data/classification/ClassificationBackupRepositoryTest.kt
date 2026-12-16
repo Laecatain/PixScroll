@@ -1,0 +1,528 @@
+package com.example.reader.data.classification
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.util.UUID
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/** Production JSON restore and the shared v1 envelope, using only JVM storage and synthetic rows. */
+class ClassificationBackupRepositoryTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    private val stamp = VideoStamp("a.mp4", "/s/a.mp4", 100, 1)
+    private val id = VideoIdentity("k1", stamp)
+    private val orphan = VideoIdentity("k-old", stamp.copy(dateModified = 2))
+    private val group = PersonGroup(UUID(1, 2), "face-group-0001")
+    private val local = PersonGroup(UUID(3, 4), PersonGroup.LOCAL_GROUP)
+    private val labels = linkedSetOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL)
+    private val row = VideoClassification(id, labels, setOf(group), linkedSetOf(OpenTag("Zed", 256), OpenTag("山", 1)))
+    private val decisions = linkedSetOf(OpenLabelDecision("Zed", null), OpenLabelDecision("山", "峰"), OpenLabelDecision("A", "峰"))
+
+    private fun fullState() = ClassificationState(
+        mapOf(id.mediaKey to row),
+        mapOf(orphan to labels),
+        linkedMapOf(id to emptySet(), orphan to linkedSetOf(local, group)),
+        mapOf(orphan to decisions),
+    )
+
+    private fun password() = "Backup-合成-2026".toCharArray()
+
+    private fun assertWiped(value: CharArray) = assertTrue(value.all { it == '\u0000' })
+
+    private fun live(name: String = "live.json"): Pair<File, ClassificationRepository> {
+        val file = File(temp.root, name).canonicalFile
+        return file to ClassificationRepository(ClassificationStorage(file))
+    }
+
+    private fun runPreview(target: ClassificationRepository, input: InputStream, password: CharArray) {
+        runBlocking {
+            target.previewRestore(input, password)
+            Unit
+        }
+    }
+
+    private suspend fun archiveOf(state: ClassificationState, name: String): ByteArray {
+        val file = File(temp.root, "$name.json").canonicalFile
+        ClassificationStorage(file).save(state)
+        val output = ByteArrayOutputStream()
+        val key = password()
+        ClassificationRepository(ClassificationStorage(file)).exportBackup(output, key)
+        assertWiped(key)
+        return output.toByteArray()
+    }
+
+    @Test fun `round trip keeps every table orphan and explicit empty and leaves streams to caller`() = runBlocking {
+        val backup = fullState()
+        val sourceFile = File(temp.root, "source.json").canonicalFile
+        ClassificationStorage(sourceFile).save(backup)
+        val sourceBytes = sourceFile.readBytes()
+        val source = ClassificationRepository(ClassificationStorage(sourceFile)).also { it.load() }
+        val output = TrackingOutput()
+        val exportPassword = password()
+        source.exportBackup(output, exportPassword)
+        assertWiped(exportPassword)
+        assertFalse(output.closed)
+        assertArrayEquals(sourceBytes, sourceFile.readBytes())
+        val archive = output.bytes()
+
+        val (targetFile, target) = live()
+        val input = TrackingInput(archive)
+        val previewPassword = password()
+        val preview = target.previewRestore(input, previewPassword)
+        assertWiped(previewPassword)
+        assertFalse(input.closed)
+        assertEquals(listOf(1, 1, 2, 1), listOf(
+            preview.videoCount, preview.correctionCount, preview.personCorrectionCount, preview.decisionCount,
+        ))
+        assertEquals(5, preview.addedCount)
+        assertEquals(0, preview.conflictCount)
+        assertEquals(0, preview.unchangedCount)
+        assertFalse(targetFile.exists())
+        assertTrue(target.state.value.classifications.isEmpty())
+
+        assertTrue(target.applyRestore(preview))
+        assertTrue(targetFile.isFile)
+        val reopened = ClassificationRepository(ClassificationStorage(targetFile)).also { it.load() }
+        assertTrue(backup.matches(reopened.state.value))
+        assertTrue(reopened.state.value.personCorrections.getValue(id).isEmpty())
+        assertEquals(listOf(local, group), reopened.state.value.personCorrections.getValue(orphan).toList())
+        assertEquals(setOf("峰"), reopened.state.value.openLabelsFor(orphan))
+        assertEquals(listOf("Zed", "山", "A"), reopened.state.value.openLabelDecisions.getValue(orphan).map { it.candidate }.toList())
+
+        val againPassword = password()
+        val again = target.previewRestore(archive.inputStream(), againPassword)
+        assertWiped(againPassword)
+        assertEquals(0, again.addedCount)
+        assertEquals(0, again.conflictCount)
+        assertEquals(5, again.unchangedCount)
+        assertFalse(target.applyRestore(again))
+    }
+
+    @Test fun `add only plan keeps local conflicts and never rekeys or drops orphan edits`() {
+        val unchanged = VideoClassification(VideoIdentity("k2", stamp), emptySet(), emptySet())
+        val localConflict = VideoClassification(id, setOf(ClassificationLabel.HD), emptySet())
+        val oldIdentity = VideoIdentity("k-old", stamp)
+        val oldRow = VideoClassification(oldIdentity, setOf(ClassificationLabel.TRAVEL), emptySet())
+        val localDecision = setOf(OpenLabelDecision("Zed", "Local"))
+        val current = ClassificationState(
+            classifications = linkedMapOf("k1" to localConflict, "k2" to unchanged),
+            corrections = mapOf(id to setOf(ClassificationLabel.HD)),
+            personCorrections = mapOf(id to emptySet()),
+            openLabelDecisions = mapOf(id to localDecision),
+        )
+        val backup = ClassificationState(
+            classifications = linkedMapOf("k1" to row.copy(labels = labels), "k2" to unchanged, "k-old" to oldRow),
+            corrections = linkedMapOf(id to labels, oldIdentity to labels),
+            personCorrections = linkedMapOf(id to setOf(group), oldIdentity to emptySet()),
+            openLabelDecisions = linkedMapOf(id to decisions, oldIdentity to decisions),
+        )
+
+        val plan = planClassificationRestore(current, backup)
+        assertEquals(4, plan.addedCount)
+        assertEquals(4, plan.conflictCount)
+        assertEquals(1, plan.unchangedCount)
+        assertEquals(3, plan.state.classifications.size)
+        assertEquals(2, plan.state.corrections.size)
+        assertEquals(2, plan.state.personCorrections.size)
+        assertEquals(2, plan.state.openLabelDecisions.size)
+        assertEquals(listOf("k1", "k2", "k-old"), plan.state.classifications.keys.toList())
+        assertEquals(setOf(ClassificationLabel.HD), plan.state.classifications.getValue("k1").labels)
+        assertTrue(plan.state.classifications.getValue("k2").labels.isEmpty())
+        assertEquals(oldIdentity, plan.state.classifications.getValue("k-old").identity)
+        assertEquals(oldRow, plan.state.classifications.getValue("k-old"))
+
+        assertEquals(setOf(ClassificationLabel.HD), plan.state.corrections.getValue(id))
+        assertEquals(labels, plan.state.corrections.getValue(oldIdentity))
+        assertTrue(plan.state.personCorrections.containsKey(id))
+        assertTrue(plan.state.personCorrections.getValue(id).isEmpty())
+        assertTrue(plan.state.personCorrections.containsKey(oldIdentity))
+        assertTrue(plan.state.personCorrections.getValue(oldIdentity).isEmpty())
+        assertEquals(localDecision, plan.state.openLabelDecisions.getValue(id))
+        assertEquals(decisions, plan.state.openLabelDecisions.getValue(oldIdentity))
+        assertEquals(setOf(id, oldIdentity), plan.state.corrections.keys)
+    }
+
+    @Test fun `collection order differences are conflicts rather than unchanged`() {
+        val groupA = PersonGroup(UUID(5, 6), "face-group-0002")
+        val groupB = PersonGroup(UUID(7, 8), "face-group-0003")
+        val localRow = VideoClassification(
+            id, linkedSetOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL),
+            linkedSetOf(groupA, groupB), linkedSetOf(OpenTag("Zed", 1), OpenTag("山", 2)),
+        )
+        val archivedRow = VideoClassification(
+            id, linkedSetOf(ClassificationLabel.TRAVEL, ClassificationLabel.HD),
+            linkedSetOf(groupB, groupA), linkedSetOf(OpenTag("山", 2), OpenTag("Zed", 1)),
+        )
+        val exact = VideoIdentity("exact", stamp)
+        val exactRow = VideoClassification(
+            exact, linkedSetOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL), emptySet(),
+        )
+        val localDecision = linkedSetOf(OpenLabelDecision("Zed", null), OpenLabelDecision("山", "峰"))
+        val archivedDecision = linkedSetOf(OpenLabelDecision("山", "峰"), OpenLabelDecision("Zed", null))
+        val current = ClassificationState(
+            classifications = linkedMapOf(id.mediaKey to localRow, exact.mediaKey to exactRow),
+            corrections = mapOf(id to linkedSetOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL)),
+            personCorrections = mapOf(id to linkedSetOf(groupA, groupB)),
+            openLabelDecisions = mapOf(id to localDecision),
+        )
+        val backup = ClassificationState(
+            classifications = linkedMapOf(id.mediaKey to archivedRow, exact.mediaKey to exactRow),
+            corrections = mapOf(id to linkedSetOf(ClassificationLabel.TRAVEL, ClassificationLabel.HD)),
+            personCorrections = mapOf(id to linkedSetOf(groupB, groupA)),
+            openLabelDecisions = mapOf(id to archivedDecision),
+        )
+
+        val plan = planClassificationRestore(current, backup)
+        assertEquals(0, plan.addedCount)
+        assertEquals(4, plan.conflictCount)
+        assertEquals(1, plan.unchangedCount)
+        assertEquals(listOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL), plan.state.classifications.getValue(id.mediaKey).labels.toList())
+        assertEquals(listOf(groupA, groupB), plan.state.classifications.getValue(id.mediaKey).personGroups.toList())
+        assertEquals(listOf("Zed", "山"), plan.state.classifications.getValue(id.mediaKey).openTags.map { it.name })
+        assertEquals(listOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL), plan.state.corrections.getValue(id).toList())
+        assertEquals(listOf(groupA, groupB), plan.state.personCorrections.getValue(id).toList())
+        assertEquals(listOf("Zed", "山"), plan.state.openLabelDecisions.getValue(id).map { it.candidate })
+    }
+
+    @Test fun `foreign stale and non add confirmations never write`() = runBlocking {
+        val localId = VideoIdentity("local", stamp)
+        val localRow = VideoClassification(localId, setOf(ClassificationLabel.HD), emptySet())
+        val localState = ClassificationState(classifications = mapOf("local" to localRow))
+        val (targetFile, target) = live()
+        ClassificationStorage(targetFile).save(localState)
+        target.load()
+        val arriving = VideoIdentity("incoming", stamp)
+        val arrivingRow = VideoClassification(arriving, setOf(ClassificationLabel.TRAVEL), emptySet())
+        val archive = archiveOf(ClassificationState(classifications = mapOf("incoming" to arrivingRow)), "incoming")
+
+        val preview = target.previewRestore(archive.inputStream(), password())
+        assertEquals(1, preview.addedCount)
+        assertEquals(0, preview.conflictCount)
+
+        val foreign = ClassificationRepository(ClassificationStorage(targetFile))
+        assertFalse(foreign.applyRestore(preview))
+        assertEquals(1, ClassificationStorage(targetFile).load().classifications.size)
+
+        target.setExcluded(localId, ClassificationLabel.HD, true)
+        val beforeState = target.state.value
+        val beforeBytes = targetFile.readBytes()
+        assertFalse(target.applyRestore(preview))
+        assertSame(beforeState, target.state.value)
+        assertArrayEquals(beforeBytes, targetFile.readBytes())
+
+        val refreshed = target.previewRestore(archive.inputStream(), password())
+        assertEquals(1, refreshed.addedCount)
+        assertTrue(target.applyRestore(refreshed))
+        assertEquals(setOf(ClassificationLabel.HD), target.state.value.corrections.getValue(localId))
+        assertEquals(2, target.state.value.classifications.size)
+        assertTrue(target.state.value.classifications.containsKey("incoming"))
+        assertEquals(ClassificationLabel.TRAVEL, target.state.value.classifications.getValue("incoming").labels.single())
+
+        val none = target.previewRestore(archive.inputStream(), password())
+        assertEquals(0, none.addedCount)
+        assertEquals(0, none.conflictCount)
+        assertEquals(1, none.unchangedCount)
+        val finalBytes = targetFile.readBytes()
+        assertFalse(target.applyRestore(none))
+        assertArrayEquals(finalBytes, targetFile.readBytes())
+    }
+
+    @Test fun `failed atomic save leaves state and file unchanged and preview can be retried`() = runBlocking {
+        val localId = VideoIdentity("local", stamp)
+        val (targetFile, target) = live()
+        ClassificationStorage(targetFile).save(
+            ClassificationState(classifications = mapOf("local" to VideoClassification(localId, setOf(ClassificationLabel.HD), emptySet()))),
+        )
+        target.load()
+        val archive = archiveOf(
+            ClassificationState(
+                classifications = mapOf("incoming" to VideoClassification(VideoIdentity("incoming", stamp), setOf(ClassificationLabel.TRAVEL), emptySet())),
+            ),
+            "incoming",
+        )
+        val preview = target.previewRestore(archive.inputStream(), password())
+        val beforeState = target.state.value
+        val beforeBytes = targetFile.readBytes()
+        val blocker = File(targetFile.path + ".new")
+        assertTrue(blocker.mkdir())
+        try {
+            File(blocker, "keep").writeText("keep")
+            try {
+                target.applyRestore(preview)
+                fail("Expected the atomic writer to fail")
+            } catch (_: IOException) {
+            }
+            assertSame(beforeState, target.state.value)
+            assertArrayEquals(beforeBytes, targetFile.readBytes())
+        } finally {
+            File(blocker, "keep").delete()
+            assertTrue(blocker.delete())
+        }
+        assertTrue(target.applyRestore(preview))
+        assertTrue(target.state.value.classifications.containsKey("incoming"))
+        assertEquals(2, target.state.value.classifications.size)
+    }
+
+    @Test fun `restore capacity failure uses the existing type and changes nothing`() = runBlocking {
+        val currentRows = LinkedHashMap<String, VideoClassification>()
+        for (index in 0 until MAX_ROWS) {
+            val key = "current:$index"
+            currentRows[key] = VideoClassification(VideoIdentity(key, stamp), emptySet(), emptySet())
+        }
+        val (targetFile, target) = live("large.json")
+        ClassificationStorage(targetFile).save(ClassificationState(classifications = currentRows))
+        target.load()
+        val incomingKey = "incoming"
+        val archive = archiveOf(
+            ClassificationState(
+                classifications = mapOf(incomingKey to VideoClassification(VideoIdentity(incomingKey, stamp), emptySet(), emptySet())),
+            ),
+            "incoming",
+        )
+        val beforeBytes = targetFile.readBytes()
+        val key = password()
+        var failure: ClassificationCapacityException? = null
+        try {
+            target.previewRestore(archive.inputStream(), key)
+        } catch (error: ClassificationCapacityException) {
+            failure = error
+        }
+        assertTrue(failure != null)
+        assertEquals(ClassificationLimit.ROWS, failure!!.limit)
+        assertWiped(key)
+        assertArrayEquals(beforeBytes, targetFile.readBytes())
+        assertEquals(MAX_ROWS, target.state.value.classifications.size)
+    }
+
+    @Test fun `wrong password tampering truncation trailing data and bad headers fail closed`() {
+        val archive = runBlocking { archiveOf(fullState(), "backup") }
+        val (targetFile, target) = live()
+        val wrong = "Wrong-合成-2026".toCharArray()
+        assertThrows(AEADBadTagException::class.java) {
+            runPreview(target, archive.inputStream(), wrong)
+        }
+        assertWiped(wrong)
+        assertFalse(targetFile.exists())
+
+        for (index in listOf(20, archive.lastIndex)) {
+            val tampered = archive.copyOf().also { it[index] = (it[index].toInt() xor 1).toByte() }
+            val key = password()
+            assertThrows(AEADBadTagException::class.java) {
+                runPreview(target, tampered.inputStream(), key)
+            }
+            assertWiped(key)
+            assertFalse(targetFile.exists())
+        }
+
+        for (size in listOf(0, 47, 64, archive.size - 1)) {
+            val key = password()
+            assertThrows(IllegalArgumentException::class.java) {
+                runPreview(target, archive.copyOf(size).inputStream(), key)
+            }
+            assertWiped(key)
+            assertFalse(targetFile.exists())
+        }
+
+        val trailingKey = password()
+        assertThrows(IllegalArgumentException::class.java) {
+            runPreview(target, (archive + 0.toByte()).inputStream(), trailingKey)
+        }
+        assertWiped(trailingKey)
+
+        for (index in listOf(0, 8, 12, 16, 19)) {
+            val broken = archive.copyOf().also { it[index] = (it[index].toInt() xor 1).toByte() }
+            val key = password()
+            assertThrows(IllegalArgumentException::class.java) {
+                runPreview(target, broken.inputStream(), key)
+            }
+            assertWiped(key)
+        }
+
+        val oversized = archive.copyOf()
+        val length = ClassificationBackupFormat.MAX_PLAIN_BYTES + 1
+        oversized[16] = (length ushr 24).toByte()
+        oversized[17] = (length ushr 16).toByte()
+        oversized[18] = (length ushr 8).toByte()
+        oversized[19] = length.toByte()
+        val oversizedKey = password()
+        assertThrows(IllegalArgumentException::class.java) {
+            runPreview(target, oversized.inputStream(), oversizedKey)
+        }
+        assertWiped(oversizedKey)
+        assertFalse(targetFile.exists())
+        assertTrue(target.state.value.classifications.isEmpty())
+    }
+
+    @Test fun `unsupported authenticated snapshot is rejected without touching state or file`() {
+        val (targetFile, target) = live()
+        val plain = """{"schemaVersion":1,"classifications":[],"corrections":[],"extra":[]}""".toByteArray()
+        val sealingPassword = password()
+        val archive = try {
+            seal(plain, sealingPassword)
+        } finally {
+            sealingPassword.fill('\u0000')
+        }
+        val key = password()
+        assertThrows(ClassificationFormatException::class.java) {
+            runPreview(target, archive.inputStream(), key)
+        }
+        assertWiped(key)
+        assertFalse(targetFile.exists())
+        assertTrue(target.state.value.classifications.isEmpty())
+        assertTrue(target.state.value.corrections.isEmpty())
+    }
+
+    @Test fun `invalid passwords are wiped before any output or decryption`() {
+        val (_, source) = live("source.json")
+        val (targetFile, target) = live()
+        val invalid = listOf(
+            "", "short", " ".repeat(12), "x".repeat(257), "x".repeat(12) + '\u0000',
+            "x".repeat(12) + '\uD800', "x".repeat(12) + '\uDC00',
+        )
+        for (value in invalid) {
+            val exportKey = value.toCharArray()
+            val output = TrackingOutput()
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { source.exportBackup(output, exportKey) }
+            }
+            assertWiped(exportKey)
+            assertEquals(0, output.size)
+            assertFalse(output.closed)
+
+            val previewKey = value.toCharArray()
+            assertThrows(IllegalArgumentException::class.java) {
+                runPreview(target, ByteArray(0).inputStream(), previewKey)
+            }
+            assertWiped(previewKey)
+            assertFalse(targetFile.exists())
+        }
+    }
+
+    @Test fun `cancelled calls and bounded reader cancellation wipe passwords and write nothing`() {
+        val backup = fullState()
+        val sourceFile = File(temp.root, "source.json").canonicalFile
+        ClassificationStorage(sourceFile).save(backup)
+        val sourceBytes = sourceFile.readBytes()
+        val source = ClassificationRepository(ClassificationStorage(sourceFile))
+        val exportOutput = TrackingOutput()
+        val exportPassword = password()
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                coroutineScope {
+                    cancel()
+                    source.exportBackup(exportOutput, exportPassword)
+                }
+            }
+        }
+        assertWiped(exportPassword)
+        assertEquals(0, exportOutput.size)
+        assertFalse(exportOutput.closed)
+        assertArrayEquals(sourceBytes, sourceFile.readBytes())
+
+        val archive = runBlocking { archiveOf(backup, "archive") }
+        val (targetFile, target) = live()
+        val previewPassword = password()
+        assertThrows(CancellationException::class.java) {
+            runPreview(target, CancelAfterInput(archive, 48), previewPassword)
+        }
+        assertWiped(previewPassword)
+        assertFalse(targetFile.exists())
+        assertTrue(target.state.value.classifications.isEmpty())
+
+        val applyPreview = runBlocking { target.previewRestore(archive.inputStream(), password()) }
+        assertEquals(5, applyPreview.addedCount)
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                coroutineScope {
+                    cancel()
+                    target.applyRestore(applyPreview)
+                    Unit
+                }
+            }
+        }
+        assertFalse(targetFile.exists())
+        assertTrue(target.state.value.classifications.isEmpty())
+    }
+
+    private fun seal(plain: ByteArray, password: CharArray): ByteArray {
+        val salt = ByteArray(16) { (it + 1).toByte() }
+        val nonce = ByteArray(12) { (it + 16).toByte() }
+        val header = ByteBuffer.allocate(48).putLong(0x5058434c42414b31L).putInt(1).putInt(600_000)
+            .putInt(plain.size).put(salt).put(nonce).array()
+        val domain = "PixScroll/classification/backup/v1\u0000".toByteArray(Charsets.US_ASCII)
+        val spec = PBEKeySpec(password, domain + salt, 600_000, 256)
+        val raw = try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(raw, "AES"), GCMParameterSpec(128, nonce))
+            cipher.updateAAD(header)
+            return header + cipher.doFinal(plain)
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    private class TrackingInput(bytes: ByteArray) : InputStream() {
+        private val delegate = ByteArrayInputStream(bytes)
+        var closed = false
+        override fun read(): Int = delegate.read()
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int = delegate.read(bytes, offset, length)
+        override fun close() {
+            closed = true
+            delegate.close()
+        }
+    }
+
+    private class TrackingOutput : OutputStream() {
+        private val delegate = ByteArrayOutputStream()
+        var closed = false
+        fun bytes(): ByteArray = delegate.toByteArray()
+        val size: Int get() = delegate.size()
+        override fun write(value: Int) = delegate.write(value)
+        override fun write(bytes: ByteArray, offset: Int, length: Int) = delegate.write(bytes, offset, length)
+        override fun close() { closed = true }
+    }
+
+    private class CancelAfterInput(private val data: ByteArray, private val stop: Int) : InputStream() {
+        private var next = 0
+        override fun read(): Int {
+            if (next >= stop) throw CancellationException("cancelled")
+            return data[next++].toInt() and 255
+        }
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            if (next >= stop) throw CancellationException("cancelled")
+            val count = minOf(length, stop - next)
+            System.arraycopy(data, next, bytes, offset, count)
+            next += count
+            return count
+        }
+    }
+}

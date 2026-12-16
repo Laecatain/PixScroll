@@ -28,6 +28,7 @@ import com.example.reader.data.classification.ImportContentException
 import com.example.reader.data.classification.contentChecks
 import com.example.reader.data.classification.ClassificationLabel
 import com.example.reader.data.classification.ClassificationRepository
+import com.example.reader.data.classification.ClassificationRestorePreview
 import com.example.reader.data.classification.PersonGroup
 import com.example.reader.data.model.MediaItem
 import com.example.reader.data.repository.MediaRepository
@@ -35,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -44,7 +46,8 @@ fun VideoClassificationScreen(
     onBack: () -> Unit,
     onPlay: (Uri) -> Unit,
 ) {
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
     val saved by repository.state.collectAsState()
     var inventory by remember { mutableStateOf(emptyList<MediaItem>()) }
@@ -70,19 +73,58 @@ fun VideoClassificationScreen(
     var selected by remember { mutableStateOf(emptySet<ClassificationLabel>()) }
     var group by remember { mutableStateOf<PersonGroup?>(null) }
     var query by remember { mutableStateOf("") }
+    // Backup passwords and files are ephemeral page state, never saved state. Restoring can
+    // invalidate filters, dialogs and pending exports built from the previous classifications.
+    var backupDestination by remember { mutableStateOf<Uri?>(null) }
+    var restoreSource by remember { mutableStateOf<Uri?>(null) }
+    var restorePreview by remember { mutableStateOf<ClassificationRestorePreview?>(null) }
+    var backupWorking by remember { mutableStateOf<String?>(null) }
 
-    fun runOperation(block: suspend () -> Unit) {
+    fun runOperation(
+        failureMessage: String = "操作失败：请检查媒体权限、文件格式或可用空间。",
+        backupLabel: String? = null,
+        block: suspend () -> Unit,
+    ) {
         if (busy) return
         busy = true
+        backupWorking = backupLabel
         message = null
-        scope.launch {
+        // Enter the password cleanup block even if the page is disposed before the next dispatch.
+        val start = if (backupLabel != null) kotlinx.coroutines.CoroutineStart.UNDISPATCHED
+            else kotlinx.coroutines.CoroutineStart.DEFAULT
+        scope.launch(start = start) {
             try { block() }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (e: ClassificationCapacityException) { capacityError = e.limit.description }
             catch (_: ImportContentException) { message = "视频内容校验失败，未保存。请重新核对视频副本与清单。" }
-            catch (_: Exception) { message = "操作失败：请检查媒体权限、文件格式或可用空间。" }
-            finally { busy = false }
+            catch (_: Exception) { message = failureMessage }
+            finally { busy = false; backupWorking = null }
         }
+    }
+
+    fun clearRestoredUi() {
+        preview = null
+        pendingExport = null
+        fingerprintDialog = null
+        hashing = null
+        fingerprintBatch = "1"
+        selected = emptySet()
+        group = null
+        correctingPeople = false
+        selectedPeopleVideos = emptySet()
+        mergingWith = null
+        selectedOpenLabels = emptySet()
+        editing = null
+        reviewingOpen = false
+        editingAccepted = false
+        editingOpen = null
+        openName = ""
+        query = ""
+        reset = false
+        capacityError = null
+        restorePreview = null
+        restoreSource = null
+        backupDestination = null
     }
 
     LaunchedEffect(media, repository) {
@@ -132,6 +174,20 @@ fun VideoClassificationScreen(
             inventory = latest
         }
     }
+    // The password dialog opens only after these pickers return. The destination is checked and
+    // written later through one "rw" descriptor, never through a truncating "w"/"wt" stream.
+    val saveBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri?.scheme == ContentResolver.SCHEME_CONTENT) {
+            restorePreview = null
+            backupDestination = uri
+        }
+    }
+    val openBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri?.scheme == ContentResolver.SCHEME_CONTENT) {
+            restorePreview = null
+            restoreSource = uri
+        }
+    }
 
     val rows = remember(inventory, saved) {
         inventory.mapNotNull { item -> saved.classificationFor(item)?.let { item to it } }
@@ -153,8 +209,10 @@ fun VideoClassificationScreen(
         TextButton(onClick = onBack) { Text("返回") }
     }) }) { padding ->
         Column(Modifier.padding(padding).padding(horizontal = 12.dp)) {
-            Text("只处理系统媒体库中可验证的可见视频。导出包含文件名、路径及标识，请选择可信位置。")
+            Text("清单只含可验证的可见视频；加密备份还包含失联视频的纠错。导出含文件名、路径及标识，请选择可信位置。")
             Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton(enabled = !busy, onClick = { saveBackup.launch(newClassificationBackupName()) }) { Text("导出备份") }
+                TextButton(enabled = !busy, onClick = { openBackup.launch(arrayOf("*/*")) }) { Text("恢复备份") }
                 TextButton(enabled = !busy, onClick = { export.launch("pixscroll-videos.json") }) { Text("导出清单") }
                 TextButton(enabled = !busy, onClick = {
                     runOperation {
@@ -404,7 +462,88 @@ fun VideoClassificationScreen(
     }
     capacityError?.let { reason ->
         AlertDialog(onDismissRequest = { capacityError = null }, title = { Text("分类存档容量已达上限") },
-            text = { Text("$reason。本次修改未保存，原有数据未变。") },
+            text = { Text("$reason。本次操作未完成，原有数据未变。") },
             confirmButton = { TextButton(onClick = { capacityError = null }) { Text("知道了") } })
     }
+    backupDestination?.let { destination ->
+        ClassificationBackupPasswordDialog(
+            creating = true,
+            onDismiss = { backupDestination = null },
+            onConfirm = { password ->
+                backupDestination = null
+                if (busy) {
+                    password.fill('\u0000')
+                } else {
+                    runOperation(
+                        failureMessage = "导出失败：目标文件可能已有内容，或位置不可写、空间不足。本机分类记录未变；所选位置可能留下空文件或不完整文件，请换新文件重试。",
+                        backupLabel = "正在创建并写入加密备份",
+                    ) {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                val archive = File.createTempFile("pixscroll-backup-", ".pxbackup", context.cacheDir)
+                                try {
+                                    archive.outputStream().use { output -> repository.exportBackup(output, password) }
+                                    currentCoroutineContext().ensureActive()
+                                    writeClassificationBackupToEmptyDocument(resolver, destination, archive)
+                                } finally {
+                                    archive.delete()
+                                }
+                            }
+                            message = "加密备份已导出。请另存密码，清除数据前用「恢复备份」预检核对。"
+                        } finally {
+                            password.fill('\u0000')
+                        }
+                    }
+                }
+            },
+        )
+    }
+    restoreSource?.let { source ->
+        ClassificationBackupPasswordDialog(
+            creating = false,
+            onDismiss = { restoreSource = null },
+            onConfirm = { password ->
+                restoreSource = null
+                if (busy) {
+                    password.fill('\u0000')
+                } else {
+                    runOperation(
+                        failureMessage = "无法读取备份。请检查密码，或确认文件格式正确且未损坏；本机记录未变。",
+                        backupLabel = "正在校验并生成恢复预检",
+                    ) {
+                        try {
+                            restorePreview = withContext(Dispatchers.IO) {
+                                val input = resolver.openInputStream(source) ?: error("Unavailable backup input")
+                                input.use { repository.previewRestore(it, password) }
+                            }
+                        } finally {
+                            password.fill('\u0000')
+                        }
+                    }
+                }
+            },
+        )
+    }
+    restorePreview?.let { candidate ->
+        ClassificationRestorePreviewDialog(
+            preview = candidate,
+            onDismiss = { restorePreview = null },
+            onConfirm = {
+                restorePreview = null
+                if (!busy) runOperation(
+                    failureMessage = "恢复失败：本机记录已变化、超出容量，或无法保存；原有数据未变，请重新预检。",
+                    backupLabel = "正在补充本机分类记录",
+                ) {
+                    val applied = repository.applyRestore(candidate)
+                    if (applied) {
+                        clearRestoredUi()
+                        message = "已补充 ${candidate.addedCount} 行；本机已有记录未被覆盖。"
+                    } else {
+                        message = "本机记录在预检后已变化，或没有可补充的行；本次未写入，请重新预检。"
+                    }
+                }
+            },
+        )
+    }
+    backupWorking?.let { label -> ClassificationBackupProgressDialog(label) }
 }
