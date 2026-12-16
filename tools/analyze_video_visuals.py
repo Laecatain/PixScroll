@@ -20,9 +20,10 @@ else:
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".3gp", ".flv", ".wmv", ".mpg", ".mpeg"}
 
 
-def plan(videos, root, *, defer_digest=False):
+def plan(videos, root, *, defer_digest=False, claimed_files=None):
     validate_rows(videos, "videos", limit=50)
-    work, seen, seen_files = [], set(), set()
+    work, seen = [], set()
+    seen_files = set() if claimed_files is None else claimed_files
     for index, video in enumerate(videos):
         try:
             result = classify(video)

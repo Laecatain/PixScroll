@@ -111,7 +111,7 @@ def _one(db, path, base, config, run_pending):
     return state, dict(metadata, visualAnalysis=visual, desktopSha256=digest)
 
 
-def run_queue(work, config, run_pending, db_path):
+def run_queue(work, config, run_pending, db_path, *, on_state=None):
     """Return ordered usable rows (possibly []); partial samples are retried.
 
     Invalid config/foreign schema raises ValueError; database failures raise
@@ -149,6 +149,8 @@ def run_queue(work, config, run_pending, db_path):
                 state, row = _one(db, video, base, config, run_pending)
                 if row is not None:
                     results.append(row)
+                if on_state is not None:
+                    on_state(state)
                 counts[state] += 1
                 print(f"Queue {index}/{len(work)}: {state}; reused={counts['reused']} "
                       f"done={counts['done']} partial={counts['partial']} "

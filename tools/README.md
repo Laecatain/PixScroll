@@ -72,6 +72,24 @@ python -B -m unittest tools.test_adaptive_frames tools.test_video_queue tools.te
 - 每个视频单独提交，终端显示复用、完成、部分、空帧、失败数。摘要不匹配、空帧和分析失败的行不进报告；`LIMITED_SAMPLE` 保留在当次报告。没有可用行时不写报告并以非零状态退出。重跑时仅复用同一媒体身份和元数据、规则版本、内容 SHA-256、模型摘要及配置下的完整结果，重试失败、空帧、部分和中断项。
 - 数据库存储摘要键、状态和完整画面标签，不存帧、人物向量、原始路径或异常文本。标签仍可能透露私人内容，队列不是加密存储；请把它和 SQLite 附属文件放在仓库外的私有非同步目录，只使用自己生成的可信队列。
 
+## 可选：大清单调度、自动分包与独立复验
+
+在仓库根目录使用 Python 3.11+。每次只读一份非空手机清单，仍限 32 MiB、5 万条、50 万个 JSON 对象。输出目录必须**尚不存在**，父目录须已存在；每次重跑换一个新目录。原有单报告命令及默认行为不变。
+
+```powershell
+python -B -m tools.batch_video_classification rules pixscroll-videos.json D:\Private\rules-01
+python -B -m tools.batch_video_classification verify D:\Private\rules-01
+python -B -m tools.batch_video_classification visual linked.json D:\Videos D:\Private\visual-01 --model 本机模型完整名称 --queue D:\Private\visual.sqlite3 --adaptive --frames 5
+python -B -m tools.batch_video_classification verify D:\Private\visual-01
+python -B -m unittest tools.test_batch_video_classification
+```
+
+- `rules` 对手机原清单按顺序跑规则，不读取视频。`visual` 需要**一份已关联清单**（每行有 `desktopFile`），不会自动拼接多份关联输出。按输入顺序每批至多 50 条，必须指定 `--queue`，沿用上节断点、摘要、本地模型及隐私限制；`--adaptive` 可选，默认固定 3 帧。此命令不做人物分析或跨批人物合并。
+- 两种模式都要求可核验的手机媒体键、文件名、完整路径、正数大小及修改时间；在整份清单中拒绝重复媒体键或重复的原路径/大小/时间组合。视觉模式还会在推理前检查全清单的副本认领、存在性、大小与摘要格式；文件缺失等预检错误直接中止。未提供可信 SHA-256 时仍不能证明手机与桌面内容相同。
+- 执行批次不等于导入包。按每包实际序列化 UTF-8 字节（含封套、分隔符、换行）、JSON 对象和结果条数动态切分，分别不超过 32 MiB、50 万、5 万。**手机只逐个预检并导入 `part-00001.json` 等独立报告，不导入 `index.json`**。Android 私有分类存档另有累计上限：整个存档 32 MiB、50 万个对象，各顶层记录数组最多 5 万条，含既有分类和纠正数据。分包不能绕过累计限制，也不能保证匹配当前手机库或全部保存成功。
+- `index.json` 最后发布。`states` 按原清单从 0 开始逐行对应，`done`/`reused` 完整，`partial`（LIMITED_SAMPLE）保留，`empty`（无帧）和 `failed`（含摘要不符或推理失败）不进报告，合计为 `missingRows`。生成和复验退出码：0 完整，1 有可用包但存在缺失或部分采样，2 致命错误（含全无可用结果、校验失败）。未发布索引的残留目录不可导入；重试视觉任务沿用队列、换新输出目录。
+- `verify` 不读视频、原清单或队列。请保持目录内仅有索引与报告；复验固定文件名、缺包/多包、各包 SHA-256、字节/对象/行数、全局身份、固定标签、状态序列摘要、部分采样位置与汇总。摘要不是签名，须信任索引来源，不能防止索引与报告一起被重写，也不能证明与原清单一致。请使用私有本地目录，避免并发写入。
+
 ## 批量关联手机清单与桌面副本
 
 可选指纹流程：手机「视频标签实验 → 导出指纹清单」输入从 1 开始的批次号，确认读取后串行计算，可取消。可验证视频按路径、媒体标识升序排列，每批最多 50 条。新建 `pixscroll-fingerprints-批次号.json`；每份文件都是独立清单，桌面处理该文件用默认 `--batch 1`，不要再次指定手机批次号。指纹需读取视频内容，清单也请妥善保管。
