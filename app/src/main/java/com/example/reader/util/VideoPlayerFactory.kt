@@ -21,6 +21,7 @@ import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 
+@androidx.annotation.OptIn(UnstableApi::class)
 object VideoPlayerFactory {
     private const val TAG = "VideoPlayer"
 
@@ -74,7 +75,6 @@ object VideoPlayerFactory {
     fun create(context: Context): ExoPlayer =
         create(context, videoWidth = 0, videoHeight = 0, isLowRam = false)
 
-    @OptIn(UnstableApi::class)
     fun create(
         context: Context,
         videoWidth: Int = 0,

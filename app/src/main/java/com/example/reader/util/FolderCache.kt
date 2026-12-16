@@ -2,13 +2,11 @@ package com.example.reader.util
 
 import android.net.Uri
 import com.example.reader.data.model.MediaFolder
-import org.json.JSONArray
 import java.io.File
 
 object FolderCache {
 
     private const val FOLDERS_CACHE_FILE = "folders_cache.json"
-    private const val HIDDEN_CACHE_FILE = "hidden_cache.json"
 
     fun saveFolders(
         cacheDir: File,
@@ -19,7 +17,11 @@ object FolderCache {
         try {
             val header = "$folderCoverStrategy|$videoCoverStrategy"
             val body = encodeFolders(folders)
-            File(cacheDir, FOLDERS_CACHE_FILE).writeText(header + '\n' + body)
+            File(cacheDir, FOLDERS_CACHE_FILE).writeCacheAtomically { writer ->
+                writer.write(header)
+                writer.write("\n")
+                writer.write(body)
+            }
         } catch (_: Exception) { }
     }
 
@@ -48,29 +50,6 @@ object FolderCache {
             }
         } catch (_: Exception) {
             emptyList()
-        }
-    }
-
-    fun saveHiddenParents(cacheDir: File, parents: Set<Long>) {
-        try {
-            val json = JSONArray()
-            for (p in parents) json.put(p)
-            File(cacheDir, HIDDEN_CACHE_FILE).writeText(json.toString())
-        } catch (_: Exception) { }
-    }
-
-    fun loadHiddenParents(cacheDir: File): Set<Long> {
-        try {
-            val file = File(cacheDir, HIDDEN_CACHE_FILE)
-            if (!file.exists()) return emptySet()
-            val json = JSONArray(file.readText())
-            val result = mutableSetOf<Long>()
-            for (i in 0 until json.length()) {
-                result.add(json.getLong(i))
-            }
-            return result
-        } catch (_: Exception) {
-            return emptySet()
         }
     }
 

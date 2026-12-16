@@ -127,7 +127,8 @@ object OsFileStat {
         MediaFileStat(
             path = path,
             size = struct.st_size,
-            modifiedSec = struct.st_mtim.tv_sec,
+            // st_mtime is the same whole-second timestamp and is available on API 26.
+            modifiedSec = struct.st_mtime,
             isDirectory = type == OsConstants.S_IFDIR,
             isRegularFile = type == OsConstants.S_IFREG
         )

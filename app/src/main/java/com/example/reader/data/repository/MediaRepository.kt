@@ -30,7 +30,6 @@ import com.example.reader.util.VideoCoverStrategy
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -40,6 +39,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import com.example.reader.util.PreferenceKeys
 import com.example.reader.util.dataStore
@@ -80,8 +80,9 @@ interface MediaRepository {
 
     fun searchFolders(query: String): Flow<List<MediaFolder>>
 
-    /** 重置扫描锁，供取消 Job 后调用 */
-    fun resetFolderScanLock() {}
+    fun cachedFolders(): List<MediaFolder>? = null
+    suspend fun persistCovers(source: List<MediaFolder>, updated: List<MediaFolder>,
+                              strategy: FolderCoverStrategy, video: VideoCoverStrategy) {}
 
     /**
      * 检查所有文件夹里"文件时间与媒体库记录不一致"的文件，交给 MediaScanner 重扫。
@@ -104,12 +105,19 @@ class AndroidMediaRepository(
 ) : MediaRepository {
 
     private val unifiedUri = MediaStore.Files.getContentUri("external")
-    private var cachedHiddenParents: Set<Long>? = null
-    @Volatile
-    private var allFoldersCache: List<MediaFolder>? = null
-    @Volatile
-    private var isFolderScanRunning = false
-    val searchIndex = SearchIndex()
+    private val scans = FolderScans()
+    override fun cachedFolders() = scans.current.folders
+
+    override suspend fun persistCovers(source: List<MediaFolder>, updated: List<MediaFolder>,
+                                       strategy: FolderCoverStrategy, video: VideoCoverStrategy) {
+        withContext(Dispatchers.IO) {
+            scans.exclusive { snapshot ->
+                if (snapshot.folders !== source) return@exclusive
+                snapshot.folders = updated
+                cacheDir?.let { FolderCache.saveFolders(it, updated, strategy.name, video.name) }
+            }
+        }
+    }
 
     /** 重扫去重：防止"重扫 → 通知 → 重新加载 → 再重扫"的循环。 */
     private val rescanDeduper = RescanDeduper()
@@ -121,8 +129,7 @@ class AndroidMediaRepository(
     override val mediaStoreChanges: SharedFlow<Unit> = _mediaStoreChanges
 
     init {
-        cacheDir?.let { searchIndex.loadFromDisk(it) }
-        cachedHiddenParents = cacheDir?.let { FolderCache.loadHiddenParents(it) }?.takeIf { it.isNotEmpty() }
+        cacheDir?.let { scans.current.index.base.loadFromDisk(it) }
         val initStrategies = try {
             val prefs = runBlocking { context.dataStore.data.first() }
             Pair(
@@ -130,7 +137,7 @@ class AndroidMediaRepository(
                 prefs[PreferenceKeys.VIDEO_COVER_STRATEGY] ?: "EXACT_1S"
             )
         } catch (_: Exception) { Pair("LATEST", "EXACT_1S") }
-        allFoldersCache = cacheDir?.let {
+        scans.current.folders = cacheDir?.let {
             FolderCache.loadFolders(it,
                 expectedFolderCoverStrategy = initStrategies.first,
                 expectedVideoCoverStrategy = initStrategies.second)
@@ -140,7 +147,6 @@ class AndroidMediaRepository(
                 folder.copy(coverImageUri = null, coverThumbnailPath = null)
             } else folder
         }
-        Log.d(TAG, "init: indexLoaded=${searchIndex.isBuilt} hiddenCached=${cachedHiddenParents != null} foldersCached=${allFoldersCache != null}")
         registerMediaObserver()
     }
 
@@ -152,9 +158,7 @@ class AndroidMediaRepository(
                 override fun onChange(selfChange: Boolean) {
                     // MediaStore mutations invalidate every derived snapshot. Searches must
                     // fall back to the resolver until the next folder scan rebuilds them.
-                    allFoldersCache = null
-                    cachedHiddenParents = null
-                    searchIndex.clear()
+                    scans.invalidate()
                     _mediaStoreChanges.tryEmit(Unit)
                 }
             }
@@ -188,13 +192,23 @@ class AndroidMediaRepository(
         coverSortMode: SortMode,
         coverSortOrder: SortOrder
     ): Flow<List<MediaFolder>> = flow {
-        // 防止重复扫描：上一次还在跑就跳过，避免 IO 风暴
-        if (isFolderScanRunning) {
-            allFoldersCache?.let { emit(it) }
-            return@flow
+        val folders = scans.exclusive { snapshot ->
+            scanFolders(snapshot, sortMode, sortOrder, includeHidden, folderCoverStrategy,
+                videoCoverStrategy, coverSortMode, coverSortOrder)
         }
-        isFolderScanRunning = true
-        try {
+        if (cachedFolders() === folders) emit(folders)
+    }.flowOn(Dispatchers.IO)
+
+    private suspend fun scanFolders(
+        snapshot: FolderScans.Snapshot,
+        sortMode: SortMode = SortMode.DATE,
+        sortOrder: SortOrder = SortOrder.DESC,
+        includeHidden: Boolean = false,
+        folderCoverStrategy: FolderCoverStrategy = FolderCoverStrategy.LATEST,
+        videoCoverStrategy: VideoCoverStrategy = VideoCoverStrategy.EXACT_1S,
+        coverSortMode: SortMode = SortMode.DATE,
+        coverSortOrder: SortOrder = SortOrder.DESC
+    ): List<MediaFolder> {
         val selection = StringBuilder(
             "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)"
         )
@@ -206,7 +220,7 @@ class AndroidMediaRepository(
         selection.append(mediaVisibilityClause(Build.VERSION.SDK_INT))
 
         if (!includeHidden) {
-            val hiddenParents = getHiddenFolderParentIds()
+            val hiddenParents = getHiddenFolderParentIds(snapshot)
             if (hiddenParents.isNotEmpty()) {
                 val placeholders = hiddenParents.joinToString(",") { "?" }
                 selection.append(" AND ${MediaStore.Files.FileColumns.PARENT} NOT IN ($placeholders)")
@@ -228,13 +242,13 @@ class AndroidMediaRepository(
             selection.toString(),
             selectionArgs.toTypedArray(),
             fullSort
-        )
+        ) ?: error("MediaStore folder query unavailable")
 
         val folderMap = linkedMapOf<Long, FolderAccumulator>()
         val searchBuilder = SearchIndex.Builder()
         val knownFilePaths = mutableSetOf<String>()
 
-        cursor?.use {
+        cursor.use {
             val idCol = it.getColumnIndex(MediaStore.Files.FileColumns._ID)
             val nameCol = it.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
             val parentCol = it.getColumnIndex(MediaStore.Files.FileColumns.PARENT)
@@ -251,6 +265,7 @@ class AndroidMediaRepository(
             val heightCol = it.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
 
             while (it.moveToNext()) {
+                currentCoroutineContext().ensureActive()
                 val parent = if (parentCol >= 0) it.getLong(parentCol) else continue
                 val data = if (dataCol >= 0) it.getString(dataCol) ?: "" else ""
                 if (data.isNotEmpty()) knownFilePaths.add(data)
@@ -375,9 +390,9 @@ class AndroidMediaRepository(
             }
         }
 
-        // Build and persist the search index atomically
-        searchIndex.build(searchBuilder.build())
-        cacheDir?.let { searchIndex.saveToDisk(it) }
+        currentCoroutineContext().ensureActive()
+        val index = ScanIndex(SearchIndex().apply { build(searchBuilder.build()) })
+        snapshot.index = index
 
         // Phase 2: FileTreeWalk per folder —补漏未被 MediaStore 索引的文件
         for ((parentId, acc) in folderMap) {
@@ -427,8 +442,9 @@ class AndroidMediaRepository(
                 }
             }
             // Add unindexed files to search index (synthetic negative IDs from path hash)
-            val syntheticEntries = unindexed.map { f ->
-                SearchableMediaEntry(
+            for (f in unindexed) {
+                currentCoroutineContext().ensureActive()
+                index.append(SearchableMediaEntry(
                     id = f.absPath.hashCode().toLong() or Long.MIN_VALUE,
                     name = File(f.absPath).name,
                     nameLower = File(f.absPath).name.lowercase(),
@@ -440,15 +456,8 @@ class AndroidMediaRepository(
                     orientation = 0,
                     width = 0,
                     height = 0
-                )
+                ))
             }
-            searchIndex.upsert(syntheticEntries)
-        }
-
-        if (folderMap.isEmpty()) {
-            emit(emptyList())
-            allFoldersCache = emptyList()
-            return@flow
         }
 
         // Apply cover strategy: override acc.coverId with the candidate
@@ -520,13 +529,19 @@ class AndroidMediaRepository(
             )
         }.sortedWith(folderComparator(sortMode, sortOrder))
 
-        cacheDir?.let { FolderCache.saveFolders(it, folders, folderCoverStrategy = folderCoverStrategy.name, videoCoverStrategy = videoCoverStrategy.name) }
-        emit(folders)
-        allFoldersCache = folders
-        } finally {
-            isFolderScanRunning = false
+        currentCoroutineContext().ensureActive()
+        val complete = index.complete()
+        if (snapshot === scans.current) {
+            snapshot.index = ScanIndex(complete)
+            cacheDir?.let { complete.saveToDisk(it) }
+            currentCoroutineContext().ensureActive()
+            if (snapshot === scans.current) {
+                cacheDir?.let { FolderCache.saveFolders(it, folders, folderCoverStrategy.name, videoCoverStrategy.name) }
+                snapshot.folders = folders
+            }
         }
-    }.flowOn(Dispatchers.IO)
+        return folders
+    }
 
     // ─── 媒体列表（Hybrid: MediaStore → FileTreeWalk）───
 
@@ -546,8 +561,8 @@ class AndroidMediaRepository(
         // Phase 1: 立即发射全部 MediaStore 结果（含可能过期的条目），不做任何同步 IO
         emit(mediaStoreItems)
 
-        // 优先用 allFoldersCache 的 folderPath（不受 mediaType 过滤影响，且来自上次完整扫描）
-        val rootPath = allFoldersCache?.find { it.id == parentId }?.folderPath?.takeIf { it.isNotEmpty() }
+        // 优先用 仓库缓存的 folderPath（不受 mediaType 过滤影响，且来自上次完整扫描）
+        val rootPath = cachedFolders()?.find { it.id == parentId }?.folderPath?.takeIf { it.isNotEmpty() }
             ?: folderPath
         if (rootPath.isEmpty()) return@flow
 
@@ -619,20 +634,21 @@ class AndroidMediaRepository(
         }
 
         // Fast path: pure in-memory search using pre-built index
-        if (searchIndex.isBuilt) {
-            Log.d(TAG, "searchMedia: in-memory path (indexSize=${searchIndex.size})")
-            val matchingEntries = searchIndex.search(query)
+        val snapshot = scans.current
+        val index = snapshot.index
+        val matchingEntries = index.search(query)
+        if (matchingEntries != null) {
             if (matchingEntries.isEmpty()) {
                 emit(emptyList())
                 return@flow
             }
-            val hiddenParents = cachedHiddenParents
-            val visibleEntries = if (hiddenParents == null || hiddenParents.isEmpty()) {
+            val hiddenParents = getHiddenFolderParentIds(snapshot)
+            val visibleEntries = if (hiddenParents.isEmpty()) {
                 matchingEntries
             } else {
                 matchingEntries.filter { it.parentId !in hiddenParents }
             }
-            emit(searchIndex.toMediaItems(visibleEntries, unifiedUri))
+            emit(index.base.toMediaItems(visibleEntries, unifiedUri))
             return@flow
         }
 
@@ -648,7 +664,7 @@ class AndroidMediaRepository(
 
         selection.append(mediaVisibilityClause(Build.VERSION.SDK_INT))
 
-        val hiddenParents = getHiddenFolderParentIds()
+        val hiddenParents = getHiddenFolderParentIds(snapshot)
         if (hiddenParents.isNotEmpty()) {
             val placeholders = hiddenParents.joinToString(",") { "?" }
             selection.append(" AND ${MediaStore.Files.FileColumns.PARENT} NOT IN ($placeholders)")
@@ -671,17 +687,9 @@ class AndroidMediaRepository(
             emit(emptyList())
             return@flow
         }
-        val cache = allFoldersCache
-        Log.d(TAG, "searchFolders: allFoldersCache=" + if (cache != null) "hit(" + cache!!.size + ")" else "miss--getAllFolders")
-        if (cache != null) {
-            emit(cache.filter { it.folderName.contains(trimmedQuery, ignoreCase = true) })
-        } else {
-            getAllFolders(SortMode.DATE, SortOrder.DESC, includeHidden = false).collect { folders ->
-                emit(folders.filter { folder ->
-                    folder.folderName.contains(trimmedQuery, ignoreCase = true)
-                })
-            }
-        }
+        // Wait for a current scan rather than collecting an empty flow or starting a duplicate.
+        val folders = scans.forSearch { scanFolders(it) }
+        emit(folders.filter { it.folderName.contains(trimmedQuery, ignoreCase = true) })
     }.flowOn(Dispatchers.IO)
 
     /**
@@ -702,6 +710,7 @@ class AndroidMediaRepository(
     // ─── 内部方法 ───
 
     override suspend fun rescanStaleFileTimes(folders: List<MediaFolder>): Int = withContext(Dispatchers.IO) {
+        val scanContext = currentCoroutineContext()
         var submitted = 0
         // 全局预算：整次手动刷新最多提交 MAX_SCAN_PER_MANUAL_REFRESH 个文件
         var budget = MAX_SCAN_PER_MANUAL_REFRESH
@@ -717,7 +726,7 @@ class AndroidMediaRepository(
                 rootPath = folder.folderPath,
                 mediaExtensions = ALL_MEDIA_EXTENSIONS,
                 excludedDirs = EXCLUDED_DIRS,
-                stat = OsFileStat::stat,
+                stat = { path -> scanContext.ensureActive(); OsFileStat.stat(path) },
                 maxDepth = 1
             )
             val claimed = submitRescan(findStaleTimePaths(dbTimes, files), budget)
@@ -873,18 +882,19 @@ class AndroidMediaRepository(
      * Subdirectory files are discovered when user opens the folder (getMediaByFolder Phase 2).
      * Skips files already known to MediaStore ([knownFilePaths]).
      */
-    private fun findUnindexedFilesLight(
+    private suspend fun findUnindexedFilesLight(
         rootPath: String,
         knownFilePaths: Set<String>
     ): List<UnindexedFileInfo> {
         val items = mutableListOf<UnindexedFileInfo>()
         try {
+            val scanContext = currentCoroutineContext()
             // 只扫直接子文件：maxDepth = 1（ADR-007 D6：单次 Os.stat，类型/大小/mtime 一次拿到）
             val files = MediaTreeScanner.scan(
                 rootPath = rootPath,
                 mediaExtensions = ALL_MEDIA_EXTENSIONS,
                 excludedDirs = EXCLUDED_DIRS,
-                stat = OsFileStat::stat,
+                stat = { path -> scanContext.ensureActive(); OsFileStat.stat(path) },
                 maxDepth = 1
             )
             for (info in files) {
@@ -1029,32 +1039,23 @@ class AndroidMediaRepository(
 
     // --- .nomedia 检测 ---
 
-    private fun getHiddenFolderParentIds(): Set<Long> {
-        cachedHiddenParents?.let { return it }
-
-        val fileCached = cacheDir?.let { FolderCache.loadHiddenParents(it) }
-        if (fileCached != null && fileCached.isNotEmpty()) {
-            cachedHiddenParents = fileCached
-            return fileCached
+    // A disk-only list of parent IDs cannot detect .nomedia changes while the app was closed.
+    private suspend fun getHiddenFolderParentIds(snapshot: FolderScans.Snapshot): Set<Long> =
+        snapshot.hiddenLock.withLock {
+            snapshot.hidden ?: mutableSetOf<Long>().also { parents ->
+                for (root in getStorageRoots()) findNomediaFolders(root, parents)
+                snapshot.hidden = parents
+            }
         }
 
-        val hiddenParents = mutableSetOf<Long>()
-        val storageDirs = getStorageRoots()
-        for (root in storageDirs) {
-            findNomediaFolders(root, hiddenParents)
-        }
-        cachedHiddenParents = hiddenParents
-        cacheDir?.let { FolderCache.saveHiddenParents(it, hiddenParents) }
-        return hiddenParents
-    }
-
-    private fun findNomediaFolders(dir: File, result: MutableSet<Long>, depth: Int = 0) {
+    private suspend fun findNomediaFolders(dir: File, result: MutableSet<Long>, depth: Int = 0) {
+        currentCoroutineContext().ensureActive()
         if (depth > 12) return
         val files = dir.listFiles() ?: return
         var hasNomedia = false
 
         for (file in files) {
-            if (file.isFile && file.name == ".nomedia") {
+            if (file.name == ".nomedia" && file.isFile) {
                 hasNomedia = true
                 break
             }
@@ -1221,9 +1222,6 @@ class AndroidMediaRepository(
             }
         }
     }
-
-    /** 重置扫描锁，供 ViewModel 取消 Job 后调用 */
-    override fun resetFolderScanLock() { isFolderScanRunning = false }
 
     companion object {
         private const val TAG = "MediaRepo"

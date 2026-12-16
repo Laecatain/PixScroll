@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import com.example.reader.data.model.MediaItem
 import java.io.File
+import java.nio.file.Files
 
 /**
  * Thread-safe in-memory search index for [MediaItem].
@@ -291,13 +292,14 @@ class SearchIndex {
      */
     fun saveToDisk(cacheDir: File) {
         val snapshot = entries
-        if (snapshot.isEmpty()) return
         try {
-            val json = encodeToCompactJson(snapshot)
             val target = File(cacheDir, CACHE_FILE)
-            val tmp = File(cacheDir, "$CACHE_FILE.tmp")
-            tmp.writeText(json)
-            tmp.renameTo(target)
+            if (snapshot.isEmpty()) {
+                Files.deleteIfExists(target.toPath())
+                return
+            }
+            val json = encodeToCompactJson(snapshot)
+            target.writeCacheAtomically { it.write(json) }
         } catch (_: Exception) { }
     }
 

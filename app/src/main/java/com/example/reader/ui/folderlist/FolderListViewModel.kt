@@ -13,27 +13,20 @@ import com.example.reader.data.model.MediaFolder
 import com.example.reader.data.repository.MediaRepository
 import com.example.reader.data.repository.SortMode
 import com.example.reader.data.repository.SortOrder
-import com.example.reader.util.FolderCache
 import com.example.reader.util.ThumbnailManager
 import com.example.reader.util.saveFolderSortMode
 import com.example.reader.util.saveFolderSortOrder
 import com.example.reader.util.settingsFlow
 import com.example.reader.util.FolderCoverStrategy
 import com.example.reader.util.VideoCoverStrategy
-import com.example.reader.util.PreferenceKeys
-import com.example.reader.util.dataStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
@@ -61,8 +54,7 @@ class FolderListViewModel(
     var coverSortOrder by mutableStateOf(SortOrder.DESC)
         private set
 
-    // 首次启动时跳过 Loading 直接显示缓存
-    private var skipNextLoading = false
+    private var coverJob: Job? = null
 
     private val _state: MutableStateFlow<FolderUiState>
     val state: StateFlow<FolderUiState>
@@ -80,37 +72,8 @@ class FolderListViewModel(
     val videoFolders: StateFlow<List<MediaFolder>>
 
     init {
-        // Cache-First: 同步读取缓存作为 StateFlow 初始值
-        // 需要同步拿策略值，否则 header 不匹配会导致缓存未命中
-        val initCoverStrategy = application?.let { ctx ->
-            runBlocking {
-                try {
-                    val prefs = ctx.dataStore.data.first()
-                    Pair(
-                        prefs[PreferenceKeys.FOLDER_COVER_STRATEGY] ?: "LATEST",
-                        prefs[PreferenceKeys.VIDEO_COVER_STRATEGY] ?: "EXACT_1S"
-                    )
-                } catch (_: Exception) { Pair("LATEST", "EXACT_1S") }
-            }
-        } ?: Pair("LATEST", "EXACT_1S")
-        val cached = application?.cacheDir?.let {
-            FolderCache.loadFolders(it,
-                expectedFolderCoverStrategy = initCoverStrategy.first,
-                expectedVideoCoverStrategy = initCoverStrategy.second)
-        }
-        // 重命名后 coverPath 可能已失效，校验文件是否存在
-        val validated = cached?.map { folder ->
-            if (folder.coverPath.isNotEmpty() && !java.io.File(folder.coverPath).exists()) {
-                folder.copy(coverImageUri = null, coverThumbnailPath = null)
-            } else folder
-        }
-        if (validated != null && validated.isNotEmpty()) {
-            Log.d(TAG, "缓存命中: ${cached.size} 个文件夹")
-            skipNextLoading = true
-            _state = MutableStateFlow(FolderUiState.Success(validated))
-        } else {
-            _state = MutableStateFlow(FolderUiState.Loading)
-        }
+        val cached = repository.cachedFolders()
+        _state = MutableStateFlow(if (cached.isNullOrEmpty()) FolderUiState.Loading else FolderUiState.Success(cached))
         state = _state.asStateFlow()
 
         imageFolders = _state.map { s ->
@@ -122,41 +85,10 @@ class FolderListViewModel(
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
         if (application != null) {
-            // ① 读取首页排序偏好并首次加载
+            // One collector handles the initial preferences and subsequent changes without a gap.
             viewModelScope.launch {
-                val initial = application.settingsFlow().first()
-                sortMode = try {
-                    SortMode.valueOf(initial.folderSortMode)
-                } catch (_: IllegalArgumentException) { SortMode.DATE }
-                sortOrder = try {
-                    SortOrder.valueOf(initial.folderSortOrder)
-                } catch (_: IllegalArgumentException) { SortOrder.DESC }
-                folderCoverStrategy = try {
-                    FolderCoverStrategy.valueOf(initial.folderCoverStrategy)
-                } catch (_: IllegalArgumentException) { FolderCoverStrategy.LATEST }
-                videoCoverStrategy = try {
-                    VideoCoverStrategy.valueOf(initial.videoCoverStrategy)
-                } catch (_: IllegalArgumentException) { VideoCoverStrategy.EXACT_1S }
-                coverSortMode = try {
-                    SortMode.valueOf(initial.coverSortMode)
-                } catch (_: IllegalArgumentException) { SortMode.DATE }
-                coverSortOrder = try {
-                    SortOrder.valueOf(initial.coverSortOrder)
-                } catch (_: IllegalArgumentException) { SortOrder.DESC }
-                // Re-validate initial cache with actual strategies
-                val revalidated = application?.cacheDir?.let {
-                    FolderCache.loadFolders(it,
-                        expectedFolderCoverStrategy = folderCoverStrategy.name,
-                        expectedVideoCoverStrategy = videoCoverStrategy.name)
-                }
-                if (revalidated == null || revalidated.isEmpty()) {
-                    _state.value = FolderUiState.Loading
-                }
-                loadFolders()
-            }
-            // ② 响应外部排序变更（设置页面写入时自动同步）
-            viewModelScope.launch {
-                application.settingsFlow().drop(1).collect { settings ->
+                var initial = true
+                application.settingsFlow().collect { settings ->
                     val newMode = try {
                         SortMode.valueOf(settings.folderSortMode)
                     } catch (_: IllegalArgumentException) { SortMode.DATE }
@@ -175,12 +107,13 @@ class FolderListViewModel(
                     val newCoverSortOrder = try {
                         SortOrder.valueOf(settings.coverSortOrder)
                     } catch (_: IllegalArgumentException) { SortOrder.DESC }
-                    if (newMode != sortMode || newOrder != sortOrder ||
+                    if (initial || newMode != sortMode || newOrder != sortOrder ||
                         newCoverStrategy != folderCoverStrategy || newVideoStrategy != videoCoverStrategy ||
                         newCoverSortMode != coverSortMode || newCoverSortOrder != coverSortOrder) {
-                        if (newVideoStrategy != videoCoverStrategy) {
+                        if (!initial && newVideoStrategy != videoCoverStrategy) {
                             thumbnailManager?.clearCache()
                         }
+                        initial = false
                         sortMode = newMode
                         sortOrder = newOrder
                         folderCoverStrategy = newCoverStrategy
@@ -191,7 +124,7 @@ class FolderListViewModel(
                     }
                 }
             }
-            // ③ 响应 MediaStore 变化（新拍照、删除文件等），debounce 1s 合并连续信号
+            // 响应 MediaStore 变化（新拍照、删除文件等），debounce 1s 合并连续信号
             viewModelScope.launch {
                 repository.mediaStoreChanges
                     .debounce(1000)
@@ -233,7 +166,6 @@ class FolderListViewModel(
 
     /** 重试加载（错误恢复） */
     fun retry() {
-        skipNextLoading = false
         loadFolders()
     }
 
@@ -271,11 +203,10 @@ class FolderListViewModel(
 
     private fun loadFolders() {
         loadJob?.cancel()
-        repository.resetFolderScanLock()
-        if (!skipNextLoading && _state.value !is FolderUiState.Success) {
+        coverJob?.cancel()
+        if (_state.value !is FolderUiState.Success) {
             _state.value = FolderUiState.Loading
         }
-        skipNextLoading = false
         loadJob = viewModelScope.launch {
             try {
                 repository.getAllFolders(sortMode = sortMode, sortOrder = sortOrder, folderCoverStrategy = folderCoverStrategy, videoCoverStrategy = videoCoverStrategy, coverSortMode = coverSortMode, coverSortOrder = coverSortOrder)
@@ -299,60 +230,27 @@ class FolderListViewModel(
     }
 
     private fun refreshCoverThumbnailCache(folders: List<MediaFolder>) {
-        val app = application ?: return
-        val videoFolders = folders.filter { folder ->
-            folder.coverIsVideo &&
-                folder.coverPath.isNotEmpty() &&
-                folder.coverThumbnailPath == null
-        }
-        if (videoFolders.isEmpty()) return
-
-        val videoFolderIds = videoFolders.map { it.id }.toSet()
-
-        viewModelScope.launch {
+        val manager = thumbnailManager ?: return
+        coverJob?.cancel()
+        val source = _state.value as? FolderUiState.Success ?: return
+        val strategy = folderCoverStrategy
+        val video = videoCoverStrategy
+        coverJob = viewModelScope.launch {
             try {
-                val thumbnailManager = ThumbnailManager(app)
-                val updatedFolders = folders.map { folder ->
-                    if (folder.id in videoFolderIds) {
-                        val thumbnail = thumbnailManager.generateThumbnail(
-                            folder.coverPath,
-                            folder.coverDateModified,
-                            folder.coverSize,
-                            videoCoverStrategy
-                        )
-                        if (thumbnail != null) {
-                            folder.copy(coverThumbnailPath = thumbnail.absolutePath)
-                        } else {
-                            folder
-                        }
-                    } else {
-                        folder
+                var changed = false
+                val updated = folders.map { folder ->
+                    if (!folder.coverIsVideo || folder.coverPath.isEmpty() || folder.coverThumbnailPath != null) {
+                        return@map folder
                     }
+                    val file = manager.generateThumbnail(folder.coverPath, folder.coverDateModified,
+                        folder.coverSize, video) ?: return@map folder
+                    changed = true
+                    folder.copy(coverThumbnailPath = file.absolutePath)
                 }
-                if (updatedFolders != folders) {
-                    val thumbnailsById = updatedFolders.associate { folder ->
-                        folder.id to folder.coverThumbnailPath
-                    }
-                    _state.update { current ->
-                        if (current is FolderUiState.Success) {
-                            val currentFolders = current.folders.map { folder ->
-                                val thumbnailPath = thumbnailsById[folder.id]
-                                if (folder.coverThumbnailPath == null && thumbnailPath != null) {
-                                    folder.copy(coverThumbnailPath = thumbnailPath)
-                                } else {
-                                    folder
-                                }
-                            }
-                            FolderUiState.Success(currentFolders)
-                        } else {
-                            current
-                        }
-                    }
-                    // Read updated state after atomic update
-                    val s = _state.value
-                    if (s is FolderUiState.Success) {
-                        FolderCache.saveFolders(app.cacheDir, s.folders, folderCoverStrategy = folderCoverStrategy.name, videoCoverStrategy = videoCoverStrategy.name)
-                    }
+                // A folder ID alone cannot distinguish covers after re-sorting or replacing a file.
+                if (changed && _state.value === source && strategy == folderCoverStrategy && video == videoCoverStrategy) {
+                    _state.value = FolderUiState.Success(updated)
+                    repository.persistCovers(folders, updated, strategy, video)
                 }
             } catch (e: CancellationException) {
                 throw e

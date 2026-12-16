@@ -1,4 +1,4 @@
-﻿package com.example.reader.ui.player
+package com.example.reader.ui.player
 
 import android.app.Activity
 import android.content.Context
@@ -67,6 +67,7 @@ private fun shouldFallbackToMediaPlayer(error: PlaybackException): Boolean =
         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
     )
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun VideoPlayerScreen(
     videoUri: Uri,
@@ -233,6 +234,14 @@ fun VideoPlayerScreen(
             }
         }
         exoPlayer.addListener(listener)
+        // A prewarmed player can reach READY and start playing before registration.
+        // Media3 does not replay those transitions to newly attached listeners.
+        if (!session.ownsPlayer) {
+            isPlaying = exoPlayer.isPlaying
+            duration = exoPlayer.duration.coerceAtLeast(0L)
+            playerPosition = exoPlayer.currentPosition.coerceIn(0L, duration)
+            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+        }
         onDispose {
             exoPlayer.removeListener(listener)
             if (!releasedInError) {
@@ -357,29 +366,29 @@ fun VideoPlayerScreen(
 
     // ── 温控检测 ──
     var thermalStatus by remember { mutableIntStateOf(0) }
-    DisposableEffect(exoPlayer) {
-        val powerManager = context.getSystemService(android.content.Context.POWER_SERVICE)
-            as android.os.PowerManager
-        val thermalListener = object : android.os.PowerManager.OnThermalStatusChangedListener {
-            override fun onThermalStatusChanged(status: Int) {
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        DisposableEffect(exoPlayer) {
+            val powerManager = context.getSystemService(android.os.PowerManager::class.java)
+            val listener = android.os.PowerManager.OnThermalStatusChangedListener { status ->
                 thermalStatus = status
                 VideoPlayerFactory.updateThermalStatus(status)
-                if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
-                    if (exoPlayer.playbackParameters.speed > 1f) {
-                        exoPlayer.setPlaybackSpeed(1f)
-                        currentSpeed = 1f
-                        isLongPressing = false
-                    }
+                if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE &&
+                    exoPlayer.playbackParameters.speed > 1f) {
+                    exoPlayer.setPlaybackSpeed(1f)
+                    currentSpeed = 1f
+                    isLongPressing = false
                 }
             }
-        }
-        try {
-            powerManager.addThermalStatusListener(thermalListener)
-        } catch (_: Throwable) { /* API < 29 */ }
-        onDispose {
             try {
-                powerManager.removeThermalStatusListener(thermalListener)
-            } catch (_: Throwable) {}
+                powerManager?.addThermalStatusListener(listener)
+            } catch (_: RuntimeException) {
+                return@DisposableEffect onDispose { }
+            }
+            onDispose {
+                try {
+                    powerManager?.removeThermalStatusListener(listener)
+                } catch (_: RuntimeException) { /* System service unavailable. */ }
+            }
         }
     }
 

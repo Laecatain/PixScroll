@@ -38,7 +38,7 @@ object MediaDimensionsCache {
                     put("h", record.height)
                 })
             }
-            File(cacheDir, FILE_NAME).writeText(json.toString())
+            File(cacheDir, FILE_NAME).writeCacheAtomically { it.write(json.toString()) }
         } catch (_: Exception) { }
     }
 }
