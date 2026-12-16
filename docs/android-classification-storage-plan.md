@@ -90,3 +90,11 @@ python -B tools/test_classification_sqlite.py
 | 100,000 | 136,597,504 | 9.968 | 7.379 |
 
 以上为单次桌面数据，含 Python 和宿主文件系统开销。主库大小不是峰值空间；操作与验证包括全量内容校验，不是单次纠错延迟。未测设备、Android 驱动、断电恢复、峰值堆或 p95，不据此放宽限制或启用切换。
+
+## 后续验证：分页与共享快照
+
+[分页原型](../app/src/debug/java/com/example/reader/data/classification/PrototypePaging.kt)按 `imported.pos` 续读，每页默认 100 条（1–200），只返回身份。数据库实例、提交代次、筛选条件或可见清单实例变化时拒绝旧令牌。权限或清单变化后，调用方必须重建可见索引、丢弃旧页。可见身份集合仍占 O(可见视频数) 内存；文件名由 Kotlin 按字面子串匹配，稀疏查询可能扫描全部候选。正式 UI 未接入，导入顺序也不保证与手机清单顺序一致。
+
+- `python -B tools/test_classification_paging.py` 使用桌面内存 SQLite 和[同一查询](../app/src/debug/resources/classification/page.sql)。一次复验中 1 万、5 万、10 万个合成身份分别命中 9 千、4.5 万、9 万条，逐页核对 90、450、900 页无重漏。只计查询和逐行核对，分别 0.360、0.561、1.340 秒，不含建库、Kotlin 可见性过滤或设备开销。
+- `./gradlew --offline testDebugUnitTest` 与 `python -B tools/test_classification_parity.py` 用同一组[合成快照](../app/src/testDebug/resources/classification/parity)验证 Kotlin JSON 仓库与桌面 SQLite 独立执行对应操作后重开结果一致。覆盖固定标签排除/恢复、开放标签拒绝/改名、空人物覆盖、无分组重导、URI 复用、保留失联纠错和失败回滚。该用例不是对 Android `PrototypeStore.patch` 的直接测试，不覆盖随机人物拆合、全部冲突与权限变化。
+- 本轮 JVM 244 项及桌面 unittest 48 项通过。Android 驱动、真机延迟与正式存储切换仍未验证。

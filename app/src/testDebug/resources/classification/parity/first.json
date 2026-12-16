@@ -1,0 +1,1 @@
+{"schemaVersion":1,"results":[{"uri":"test:1","name":"a.mp4","folderPath":"/synthetic/a.mp4","size":5000000000,"dateModified":100,"labels":[{"id":"TRAVEL"},{"id":"HD"}],"visualAnalysis":{"openTags":[{"name":"Peak","supportFrames":256},{"name":"Mist","supportFrames":2}]},"personGroupCandidates":["face-group-0001"]}],"personGrouping":{"scope":"0123456789ab4def89ab0123456789ab"}}

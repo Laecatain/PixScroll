@@ -226,6 +226,29 @@ internal class PrototypeStore private constructor(private val db: SQLiteDatabase
         }
     }
 
+    private val pagingOwner = Any()
+
+    /** Background only. Discard previous pages and restart on stale continuation or visibility change. */
+    fun page(
+        visible: PrototypeVisibility,
+        filter: PrototypeFilter = PrototypeFilter(),
+        after: PrototypeContinuation? = null,
+        size: Int = 100,
+    ): PrototypePage = transaction {
+        val generation = db.number("SELECT generation FROM meta WHERE singleton=1")
+        prototypePage(pagingOwner, generation, visible, filter, after, size) { query, position, limit ->
+            db.rawQuery(query.sql, query.args(position, limit)).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        val stamp = VideoStamp(cursor.getString(2), cursor.getString(3), cursor.getLong(4), cursor.getLong(5))
+                        val identity = checkNotNull(InventoryRow(cursor.getString(1), stamp, true).identity())
+                        add(PrototypeCandidate(cursor.getLong(0), identity))
+                    }
+                }
+            }
+        }
+    }
+
     fun load(): ClassificationState = transaction {
         sourceDigest()
         val ids = hashMapOf<Long, VideoIdentity>()
