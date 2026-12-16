@@ -164,14 +164,25 @@ internal class IdentityFields {
     }
 }
 
-internal fun writeInventory(output: OutputStream, inventory: List<InventoryRow>): Int {
+internal fun writeInventory(
+    output: OutputStream,
+    inventory: List<InventoryRow>,
+    fingerprints: Map<VideoIdentity, VideoFingerprint> = emptyMap(),
+): Int {
     val usable = inventory.mapNotNull { row -> row.identity()?.let { row to it } }
     if (usable.size > MAX_ROWS) invalidClassification("Inventory exceeds 50,000 videos")
+    if (fingerprints.isNotEmpty()) {
+        require(usable.size == inventory.size && usable.size == fingerprints.size &&
+            usable.map { it.second }.toSet() == fingerprints.keys)
+    }
     val writer = jsonWriter(output)
     writer.write("{\"schemaVersion\":1,\"videos\":")
     writer.jsonArray(usable) { (row, identity) ->
         write('{'.code)
         jsonIdentity(identity)
+        fingerprints[identity]?.let { hashes ->
+            write(",\"quickSha256\":\"${hashes.quickSha256}\",\"sha256\":\"${hashes.sha256}\"")
+        }
         if (row.width > 0 && row.height > 0) {
             write(",\"width\":${row.width},\"height\":${row.height}")
         }

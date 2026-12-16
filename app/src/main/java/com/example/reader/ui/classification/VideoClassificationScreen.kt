@@ -2,9 +2,16 @@ package com.example.reader.ui.classification
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.provider.OpenableColumns
+import com.example.reader.data.classification.InventoryRow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -42,6 +49,11 @@ fun VideoClassificationScreen(
     var message by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<ClassificationImportPreview?>(null) }
     var reset by remember { mutableStateOf(false) }
+    var fingerprintDialog by remember { mutableStateOf<List<List<InventoryRow>>?>(null) }
+    var hashing by remember { mutableStateOf<Job?>(null) }
+    // Never put a sensitive manifest in saved state. A recreated screen must start over.
+    var pendingExport by remember { mutableStateOf<ByteArray?>(null) }
+    var fingerprintBatch by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("1") }
     var editing by remember { mutableStateOf<MediaItem?>(null) }
     var correctingPeople by remember { mutableStateOf(false) }
     var reviewingOpen by remember { mutableStateOf(false) }
@@ -82,6 +94,27 @@ fun VideoClassificationScreen(
             message = "已导出 $count 条视频元数据，不包含视频或画面。"
         }
     }
+    val saveFingerprint = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val data = pendingExport
+        pendingExport = null
+        if (uri?.scheme == ContentResolver.SCHEME_CONTENT) {
+            if (data == null) message = "指纹清单已失效，请重新计算。"
+            else runOperation {
+                withContext(Dispatchers.IO) {
+                    resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                        val column = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (cursor.moveToFirst() && column >= 0 && !cursor.isNull(column)) {
+                            check(cursor.getLong(column) <= 0) { "Destination is not empty" }
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    val output = resolver.openOutputStream(uri, "w") ?: error("Unavailable output")
+                    output.use { it.write(data) }
+                }
+                message = "已导出本批指纹清单，请妥善保管。"
+            }
+        }
+    }
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri?.scheme == ContentResolver.SCHEME_CONTENT) runOperation {
             preview = null
@@ -117,6 +150,13 @@ fun VideoClassificationScreen(
             Text("只处理系统媒体库中可验证的可见视频。导出包含文件名、路径及标识，请选择可信位置。")
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(enabled = !busy, onClick = { export.launch("pixscroll-videos.json") }) { Text("导出清单") }
+                TextButton(enabled = !busy, onClick = {
+                    runOperation {
+                        inventory = media.classificationInventory()
+                        val batches = repository.inventoryBatches(inventory)
+                        if (batches.isEmpty()) message = "没有可验证的视频。" else fingerprintDialog = batches
+                    }
+                }) { Text("导出指纹清单") }
                 TextButton(enabled = !busy, onClick = { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }) { Text("预检结果") }
                 TextButton(enabled = !busy, onClick = { runOperation { repository.load(); inventory = media.classificationInventory() } }) { Text("刷新") }
                 TextButton(enabled = !busy, onClick = { reset = true }) { Text("清除数据") }
@@ -205,6 +245,52 @@ fun VideoClassificationScreen(
         }
     }
 
+    hashing?.let { job ->
+        AlertDialog(onDismissRequest = { job.cancel() }, title = { Text("正在计算视频指纹") },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+            confirmButton = { TextButton(onClick = { job.cancel() }) { Text("取消计算") } })
+    }
+    fingerprintDialog?.let { batches ->
+        val batch = fingerprintBatch.toIntOrNull() ?: 0
+        val selectedRows = batches.getOrNull(batch - 1)
+        AlertDialog(onDismissRequest = { fingerprintDialog = null }, title = { Text("导出指纹清单") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("按路径、媒体标识排序，每批最多 50 个。将逐个完整读取本批视频，可能耗时、耗电。路径和 SHA-256 指纹可用于识别同一视频，属于敏感信息，请仅保存到可信位置。")
+                    OutlinedTextField(fingerprintBatch, { value ->
+                        if (value.length <= 9 && value.all { it in '0'..'9' }) fingerprintBatch = value
+                    }, singleLine = true, label = { Text("批次号（1–${batches.size}）") }, isError = selectedRows == null)
+                    if (selectedRows != null) {
+                        val bytes = selectedRows.sumOf { it.stamp.size }
+                        Text("本批 ${selectedRows.size} 个，共 ${android.text.format.Formatter.formatFileSize(LocalContext.current, bytes)}")
+                        LazyColumn(Modifier.heightIn(max = 120.dp)) {
+                            items(selectedRows) { Text(it.stamp.path, style = MaterialTheme.typography.bodySmall) }
+                        }
+                    }
+                }
+            }, confirmButton = {
+                TextButton(enabled = selectedRows != null && !busy, onClick = {
+                    fingerprintDialog = null
+                    runOperation {
+                        hashing = currentCoroutineContext().job
+                        try {
+                            val latest = media.classificationInventory()
+                            inventory = latest
+                            val data = repository.prepareFingerprintExport(latest, batch, checkNotNull(selectedRows))
+                            currentCoroutineContext().ensureActive()
+                            pendingExport = data
+                            saveFingerprint.launch("pixscroll-fingerprints-$batch.json")
+                        } catch (cancelled: CancellationException) {
+                            pendingExport = null
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            pendingExport = null
+                            throw failure
+                        } finally { hashing = null }
+                    }
+                }) { Text("确认读取") }
+            }, dismissButton = { TextButton(onClick = { fingerprintDialog = null }) { Text("取消") } })
+    }
     if (reset) {
         AlertDialog(onDismissRequest = { reset = false }, title = { Text("清除视频标签数据？") },
             text = { Text("清除本机保存的标签、人物组和纠正记录，不会删除视频或已导出的文件。") },

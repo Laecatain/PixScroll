@@ -1,5 +1,6 @@
 """Suggest desktop copies for a phone inventory; weak matches require explicit approval."""
 import argparse
+from hashlib import sha256
 from collections import defaultdict, Counter
 import json
 from pathlib import Path
@@ -7,6 +8,32 @@ import re
 
 from .analyze_video_visuals import VIDEO_SUFFIXES, desktop_digest
 from .video_manifest_io import MAX_JSON_BYTES, read_json, validate_rows
+
+
+BLOCK = 65536
+
+
+def quick_digest(path, size):
+    if size <= 3 * BLOCK:
+        return desktop_digest(path)
+    digest = sha256()
+    with path.open('rb') as stream:
+        for offset in (0, (size - BLOCK) // 2, size - BLOCK):
+            stream.seek(offset)
+            data = stream.read(BLOCK)
+            if len(data) != BLOCK:
+                raise ValueError('Desktop copy changed during fingerprinting')
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def _digest_field(row, index, field):
+    value = row.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch('[0-9a-fA-F]{64}', value):
+        raise ValueError(f'videos[{index}] has an invalid {field}')
+    return value.lower()
 
 
 def scan(root):
@@ -34,7 +61,7 @@ def associate(manifest, root, files, approvals, *, batch=1):
     for name, size in files:
         by_size[size].append(name)
         by_name_size[(name.casefold(), size)].append(name)
-    hashes = {}
+    hashes, quick_hashes = {}, {}
     report, linked = [], []
     for index in selected:
         row = videos[index]
@@ -43,16 +70,24 @@ def associate(manifest, root, files, approvals, *, batch=1):
         name, path, size = row.get('name'), row.get('path'), row.get('size')
         if not isinstance(name, str) or not name or not isinstance(path, str) or not path.startswith('/') or path.rsplit('/', 1)[-1] != name or type(size) is not int or size <= 0:
             raise ValueError(f'videos[{index}] lacks a verifiable phone path and size')
-        digest = row.get('sha256')
-        if digest is not None and (not isinstance(digest, str) or not re.fullmatch('[0-9a-fA-F]{64}', digest)):
-            raise ValueError(f'videos[{index}] has an invalid sha256')
-        if digest:
+        digest = _digest_field(row, index, 'sha256')
+        quick = _digest_field(row, index, 'quickSha256')
+        if digest or quick:
             candidates = []
             for local in by_size[size]:
-                if local not in hashes:
-                    hashes[local] = desktop_digest(root / local)
-                if hashes[local] == digest.lower():
-                    candidates.append(local)
+                if quick:
+                    # For small files both digests cover exactly the same bytes.
+                    cache = hashes if size <= 3 * BLOCK else quick_hashes
+                    if local not in cache:
+                        cache[local] = quick_digest(root / local, size)
+                    if cache[local] != quick:
+                        continue
+                if digest:
+                    if local not in hashes:
+                        hashes[local] = desktop_digest(root / local)
+                    if hashes[local] != digest:
+                        continue
+                candidates.append(local)
         else:
             candidates = by_name_size[(name.casefold(), size)]
         approved = approvals.get(index)

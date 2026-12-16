@@ -31,6 +31,22 @@ class ClassificationRepository internal constructor(private val storage: Classif
         writeInventory(output, inventory.map(MediaItem::inventoryRow))
     }
 
+    internal suspend fun inventoryBatches(inventory: List<MediaItem>) = withContext(Dispatchers.IO) {
+        fingerprintBatches(inventory.map(MediaItem::inventoryRow))
+    }
+
+    /** Re-select from the current device inventory, not a report or a stale UI selection. */
+    internal suspend fun prepareFingerprintExport(
+        inventory: List<MediaItem>, batch: Int, confirmed: List<InventoryRow>,
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val rows = inventoryBatches(inventory)[batch - 1]
+        require(rows == confirmed)
+        val hashes = fingerprintBatch(rows)
+        val buffer = java.io.ByteArrayOutputStream()
+        writeInventory(buffer, rows, hashes)
+        buffer.toByteArray()
+    }
+
     /** Parsing and matching make no persistent or observable state changes. The caller owns the stream. */
     suspend fun previewImport(input: InputStream, inventory: List<MediaItem>): ClassificationImportPreview =
         withContext(Dispatchers.IO) { previewRows(input, inventory.map(MediaItem::inventoryRow)) }

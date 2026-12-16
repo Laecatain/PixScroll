@@ -57,7 +57,32 @@ python -B -m tools.test_desktop_video_library
 
 `--previous` 只复用本机可信报告中完整的画面分析：视频内容 SHA-256、模型摘要、抽帧配置与流程版本需一致。仍需读取视频字节，节省的是推理，不是文件读取；请使用稳定副本。人物分组不能与增量复用同跑，不自动跨批合并。
 
+## 可选：自适应抽帧和断点续跑
+
+两个开关可单独使用。不加开关仍按固定帧数分析，模型请求失败会中止，不创建数据库。以下示例中，第二次运行沿用队列，报告另取新文件名：
+
+```powershell
+python -B -m tools.analyze_video_visuals linked.json D:\Videos first.json --model 本机模型完整名称 --adaptive --frames 5 --queue D:\Private\visual.sqlite3
+python -B -m tools.analyze_video_visuals linked.json D:\Videos retry.json --model 本机模型完整名称 --adaptive --frames 5 --queue D:\Private\visual.sqlite3
+python -B -m unittest tools.test_adaptive_frames tools.test_video_queue tools.test_video_queue_cli tools.test_analyze_video_visuals
+```
+
+- `--adaptive` 把 `--frames` 当上限。按时长从 0、3、12、60、300 秒起分别计划 1、2、3、4、5 帧，受已知总帧数限制。每段最多探测 3 帧，优先保留清晰且不重复的画面；无法定位时可退回有限的开头片段。短片达到实际目标 `requestedFrames` 就算完整；全被质量过滤也记为 `NO_FRAMES`，不代表一定解码失败。自适应配置 `adaptive-v1` 不复用固定抽帧缓存。
+- `--queue` 指定专用本地 `.db`、`.sqlite` 或 `.sqlite3` 路径，首次运行不要预建空文件。需有本地模型摘要，不可与 `--previous` 或人物分组并用。队列、输入和输出分开，勿同时运行多个写入者。每批最多 50 条；清单结构、路径、大小和摘要格式须先整批通过预检。
+- 每个视频单独提交，终端显示复用、完成、部分、空帧、失败数。摘要不匹配、空帧和分析失败的行不进报告；`LIMITED_SAMPLE` 保留在当次报告。没有可用行时不写报告并以非零状态退出。重跑时仅复用同一媒体身份和元数据、规则版本、内容 SHA-256、模型摘要及配置下的完整结果，重试失败、空帧、部分和中断项。
+- 数据库存储摘要键、状态和完整画面标签，不存帧、人物向量、原始路径或异常文本。标签仍可能透露私人内容，队列不是加密存储；请把它和 SQLite 附属文件放在仓库外的私有非同步目录，只使用自己生成的可信队列。
+
 ## 批量关联手机清单与桌面副本
+
+可选指纹流程：手机「视频标签实验 → 导出指纹清单」输入从 1 开始的批次号，确认读取后串行计算，可取消。可验证视频按路径、媒体标识升序排列，每批最多 50 条。新建 `pixscroll-fingerprints-批次号.json`；每份文件都是独立清单，桌面处理该文件用默认 `--batch 1`，不要再次指定手机批次号。指纹需读取视频内容，清单也请妥善保管。
+
+`quickSha256` 只能用作预筛，不能证明内容相同；只有完整 `sha256` 唯一匹配才能自动关联。可改名的是桌面副本，手机端路径、文件名等匹配信息必须保留，指纹不用于绕过手机导入校验。例：
+
+```powershell
+python -B -m tools.associate_video_copies pixscroll-fingerprints-2.json D:\Videos --output linked.json
+```
+
+普通清单示例：
 
 ```powershell
 python -B -m tools.associate_video_copies pixscroll-videos.json D:\Videos --batch 1
