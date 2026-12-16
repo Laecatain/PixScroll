@@ -89,19 +89,18 @@ internal class ClassificationBackupCipher internal constructor(private val passw
     }
 
     /**
-     * Reads exactly one bounded envelope and authenticates every ciphertext byte before
-     * returning plaintext. Truncated or trailing input fails with IllegalArgumentException;
-     * a wrong password or modified authenticated bytes fails with AEADBadTagException.
+     * Authenticate one bounded envelope in place. Only expose the authenticated prefix to
+     * the reader. The entire buffer is wiped even on tag failure, cancellation or parse error.
      */
-    fun decrypt(input: InputStream, checkActive: () -> Unit = {}): ByteArray {
+    inline fun <T> withDecrypted(
+        input: InputStream,
+        noinline checkActive: () -> Unit = {},
+        read: (InputStream) -> T,
+    ): T {
+        checkActive()
         val header = ByteArray(ClassificationBackupFormat.HEADER_BYTES)
         readFully(input, header, checkActive)
-        val fields = ByteBuffer.wrap(header)
-        require(fields.long == MAGIC && fields.int == VERSION && fields.int == ITERATIONS) {
-            "Unsupported backup envelope"
-        }
-        val plainLength = fields.int
-        require(plainLength in 1..ClassificationBackupFormat.MAX_PLAIN_BYTES) { "Invalid backup length" }
+        val plainLength = checkedPlainLength(header)
         val body = ByteArray(plainLength + ClassificationBackupFormat.TAG_BYTES)
         try {
             readFully(input, body, checkActive)
@@ -109,35 +108,41 @@ internal class ClassificationBackupCipher internal constructor(private val passw
             if (input.read() != -1) invalidClassification("Encrypted backup has trailing data")
             val cipher = cipher(Cipher.DECRYPT_MODE, header)
             checkActive()
-            return cipher.doFinal(body)
+            val length = cipher.doFinal(body, 0, body.size, body, 0)
+            require(length == plainLength) { "Invalid authenticated snapshot length" }
+            checkActive()
+            return read(body.inputStream(0, length))
         } finally {
             body.fill(0)
         }
     }
 
-    /** Authenticate and strictly decode; no plaintext bytes survive an unsuccessful parse. */
-    fun decryptState(input: InputStream, checkActive: () -> Unit = {}): ClassificationState {
-        checkActive()
-        val plain = decrypt(input, checkActive)
-        try {
-            checkActive()
-            return ClassificationJson(plain.inputStream()).readSnapshot()
-        } finally {
-            plain.fill(0)
+    private fun checkedPlainLength(header: ByteArray): Int {
+        val fields = ByteBuffer.wrap(header)
+        require(fields.long == MAGIC && fields.int == VERSION && fields.int == ITERATIONS) {
+            "Unsupported backup envelope"
         }
+        val length = fields.int
+        require(length in 1..ClassificationBackupFormat.MAX_PLAIN_BYTES) { "Invalid backup length" }
+        return length
     }
 
     private fun readFully(input: InputStream, target: ByteArray, checkActive: () -> Unit) {
+        // Never pass the eventual plaintext buffer to a caller-controlled input stream.
+        val chunk = ByteArray(minOf(target.size, 64 * 1024))
         var offset = 0
         while (offset < target.size) {
             checkActive()
-            val count = input.read(target, offset, target.size - offset)
+            val requested = minOf(chunk.size, target.size - offset)
+            val count = input.read(chunk, 0, requested)
             if (count < 0) throw IllegalArgumentException("Truncated encrypted backup")
             if (count == 0) {
                 val next = input.read()
                 if (next < 0) throw IllegalArgumentException("Truncated encrypted backup")
                 target[offset++] = next.toByte()
             } else {
+                require(count <= requested)
+                chunk.copyInto(target, offset, 0, count)
                 offset += count
             }
         }

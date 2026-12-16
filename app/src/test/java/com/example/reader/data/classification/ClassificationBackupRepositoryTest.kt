@@ -211,6 +211,12 @@ class ClassificationBackupRepositoryTest {
         assertArrayEquals(expected, targetFile.readBytes())
     }
 
+    private fun snapshotJson(state: ClassificationState): ClassificationJson {
+        val bytes = ByteArrayOutputStream()
+        writeClassificationState(bytes, state)
+        return ClassificationJson(bytes.toByteArray().inputStream())
+    }
+
     @Test fun `add only plan keeps local conflicts and never rekeys or drops orphan edits`() {
         val unchanged = VideoClassification(VideoIdentity("k2", stamp), emptySet(), emptySet())
         val localConflict = VideoClassification(id, setOf(ClassificationLabel.HD), emptySet())
@@ -230,7 +236,7 @@ class ClassificationBackupRepositoryTest {
             openLabelDecisions = linkedMapOf(id to decisions, oldIdentity to decisions),
         )
 
-        val plan = planClassificationRestore(current, backup)
+        val plan = planClassificationRestore(current, snapshotJson(backup))
         assertEquals(4, plan.addedCount)
         assertEquals(4, plan.conflictCount)
         assertEquals(1, plan.unchangedCount)
@@ -285,8 +291,9 @@ class ClassificationBackupRepositoryTest {
             openLabelDecisions = mapOf(id to archivedDecision),
         )
 
-        val plan = planClassificationRestore(current, backup)
+        val plan = planClassificationRestore(current, snapshotJson(backup))
         assertEquals(0, plan.addedCount)
+        assertSame(current, plan.state)
         assertEquals(4, plan.conflictCount)
         assertEquals(1, plan.unchangedCount)
         assertEquals(listOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL), plan.state.classifications.getValue(id.mediaKey).labels.toList())
@@ -340,21 +347,41 @@ class ClassificationBackupRepositoryTest {
         assertArrayEquals(finalBytes, targetFile.readBytes())
     }
 
-    @Test fun `failed atomic save leaves state and file unchanged and preview can be retried`() = runBlocking {
-        val localId = VideoIdentity("local", stamp)
-        val (targetFile, target) = live()
-        ClassificationStorage(targetFile).save(
-            ClassificationState(classifications = mapOf("local" to VideoClassification(localId, setOf(ClassificationLabel.HD), emptySet()))),
-        )
+    @Test fun `cold confirmation rejects a disk order change without publishing either snapshot`() = runBlocking {
+        val (file, target) = live()
+        val storage = ClassificationStorage(file)
+        storage.save(ClassificationState(corrections = mapOf(orphan to labels)))
+        val initial = target.state.value
+        val archive = archiveOf(fullState(), "incoming")
+        val preview = target.previewRestore(archive.inputStream(), password())
+        assertTrue(preview.addedCount > 0)
+        val changed = ClassificationState(corrections = mapOf(orphan to labels.reversed().toSet()))
+        storage.save(changed)
+        val bytes = file.readBytes()
+        assertFalse(target.applyRestore(preview))
+        assertSame(initial, target.state.value)
+        assertArrayEquals(bytes, file.readBytes())
         target.load()
+        assertTrue(changed.matches(target.state.value))
+    }
+
+    @Test fun `failed atomic save leaves state and file unchanged and preview can be retried`() = runBlocking {
         val archive = archiveOf(
             ClassificationState(
                 classifications = mapOf("incoming" to VideoClassification(VideoIdentity("incoming", stamp), setOf(ClassificationLabel.TRAVEL), emptySet())),
             ),
             "incoming",
         )
-        val preview = target.previewRestore(archive.inputStream(), password())
+        for (loaded in listOf(false, true)) checkFailedSaveAndRetry(archive, loaded)
+    }
+
+    private suspend fun checkFailedSaveAndRetry(archive: ByteArray, loaded: Boolean) {
+        val (targetFile, target) = live("target-$loaded.json")
+        ClassificationStorage(targetFile).save(fullState())
+        if (loaded) target.load()
         val beforeState = target.state.value
+        val preview = target.previewRestore(archive.inputStream(), password())
+        assertSame(beforeState, target.state.value)
         val beforeBytes = targetFile.readBytes()
         val blocker = File(targetFile.path + ".new")
         assertTrue(blocker.mkdir())
@@ -373,7 +400,9 @@ class ClassificationBackupRepositoryTest {
         }
         assertTrue(target.applyRestore(preview))
         assertTrue(target.state.value.classifications.containsKey("incoming"))
+        assertEquals(row, target.state.value.classifications[id.mediaKey])
         assertEquals(2, target.state.value.classifications.size)
+        assertTrue(target.state.value.matches(ClassificationStorage(targetFile).load()))
     }
 
     @Test fun `restore capacity failure uses the existing type and changes nothing`() = runBlocking {
@@ -466,15 +495,78 @@ class ClassificationBackupRepositoryTest {
         assertTrue(target.state.value.classifications.isEmpty())
     }
 
+    @Test fun `in place decryption isolates caller buffers and wipes plaintext after a reader failure`() {
+        val plain = """{"schemaVersion":1,"classifications":[],"corrections":[]}""".toByteArray()
+        val archive = seal(plain)
+        val buffers = mutableListOf<ByteArray>()
+        val input = object : ByteArrayInputStream(archive) {
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                buffers.add(bytes)
+                return super.read(bytes, offset, length)
+            }
+        }
+        val key = password()
+        lateinit var released: InputStream
+        assertThrows(IOException::class.java) {
+            ClassificationBackupFormat.withPasswordBlocking(key) { cipher ->
+                cipher.withDecrypted(input) { snapshot ->
+                    released = snapshot
+                    assertArrayEquals(plain, snapshot.readBytes())
+                    assertFalse(buffers.any { it.take(plain.size) == plain.toList() })
+                    throw IOException("Synthetic reader failure")
+                }
+            }
+        }
+        assertWiped(key)
+        released.reset()
+        assertArrayEquals(ByteArray(plain.size), released.readBytes())
+    }
+
+    @Test fun `authenticated duplicate keys are rejected even when local rows conflict`() {
+        val (file, target) = live()
+        ClassificationStorage(file).save(fullState().updated(
+            corrections = mapOf(id to labels), openLabelDecisions = mapOf(id to decisions),
+        ))
+        runBlocking { target.load() }
+        val before = target.state.value
+        val bytes = file.readBytes()
+        fun fields(modified: Int) =
+            """"mediaKey":"k1","name":"a.mp4","path":"/s/a.mp4","size":100,"dateModified":$modified"""
+        val first = """{${fields(1)},"labels":["HD"]}"""
+        val other = """{${fields(2)},"labels":["HD"]}"""
+        val groupEdit = """{${fields(1)},"personGroups":[]}"""
+        val decision = """{${fields(1)},"decisions":[{"candidate":"Zed"}]}"""
+        fun archive(imports: String = "", exclusions: String = "", groups: String = "", choices: String = "") =
+            seal("""{"schemaVersion":1,"classifications":[$imports],"corrections":[$exclusions],
+                "personCorrections":[$groups],"openLabelDecisions":[$choices]}""".toByteArray())
+
+        for (invalid in listOf(
+            archive(imports = "$first,$other"),
+            archive(exclusions = "$first,$first"),
+            archive(exclusions = "$other,$other"),
+            archive(groups = "$groupEdit,$groupEdit"),
+            archive(choices = "$decision,$decision"),
+        )) {
+            val key = password()
+            assertThrows(ClassificationFormatException::class.java) { runPreview(target, invalid.inputStream(), key) }
+            assertWiped(key)
+            assertSame(before, target.state.value)
+            assertArrayEquals(bytes, file.readBytes())
+        }
+        // The same media key with a different stamp is a separate correction, never a rebind.
+        val valid = archive(first, "$first,$other", groupEdit, decision)
+        val preview = runBlocking { target.previewRestore(valid.inputStream(), password()) }
+        assertEquals(3, preview.conflictCount)
+        assertEquals(1, preview.unchangedCount)
+        assertEquals(1, preview.addedCount)
+        assertEquals(labels, preview.merged.corrections[id])
+        assertEquals(setOf(ClassificationLabel.HD), preview.merged.corrections[id.copy(stamp = stamp.copy(dateModified = 2))])
+    }
+
     @Test fun `unsupported authenticated snapshot is rejected without touching state or file`() {
         val (targetFile, target) = live()
         val plain = """{"schemaVersion":1,"classifications":[],"corrections":[],"extra":[]}""".toByteArray()
-        val sealingPassword = password()
-        val archive = try {
-            seal(plain, sealingPassword)
-        } finally {
-            sealingPassword.fill('\u0000')
-        }
+        val archive = seal(plain)
         val key = password()
         assertThrows(ClassificationFormatException::class.java) {
             runPreview(target, archive.inputStream(), key)
@@ -557,13 +649,18 @@ class ClassificationBackupRepositoryTest {
         assertTrue(target.state.value.classifications.isEmpty())
     }
 
-    private fun seal(plain: ByteArray, password: CharArray): ByteArray {
+    private fun seal(plain: ByteArray): ByteArray {
         val salt = ByteArray(16) { (it + 1).toByte() }
-        val nonce = ByteArray(12) { (it + 16).toByte() }
+        val nonce = ByteArray(12).also(java.security.SecureRandom()::nextBytes)
         val header = ByteBuffer.allocate(48).putLong(0x5058434c42414b31L).putInt(1).putInt(600_000)
             .putInt(plain.size).put(salt).put(nonce).array()
         val domain = "PixScroll/classification/backup/v1\u0000".toByteArray(Charsets.US_ASCII)
-        val spec = PBEKeySpec(password, domain + salt, 600_000, 256)
+        val sealingPassword = password()
+        val spec = try {
+            PBEKeySpec(sealingPassword, domain + salt, 600_000, 256)
+        } finally {
+            sealingPassword.fill('\u0000')
+        }
         val raw = try {
             SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
         } finally {

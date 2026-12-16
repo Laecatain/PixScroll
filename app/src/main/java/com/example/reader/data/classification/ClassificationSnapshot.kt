@@ -17,7 +17,7 @@ internal fun <T> Set<T>.matchesOrdered(other: Set<T>): Boolean = toList() == oth
 private fun <T> Map<VideoIdentity, Set<T>>.matches(other: Map<VideoIdentity, Set<T>>) =
     keys.toList() == other.keys.toList() && all { (key, values) -> values.matchesOrdered(other.getValue(key)) }
 
-/** Restore builds a new table. Export checks each row against the frozen table in order,
+/** Full decoding builds a new table. Export checks each row against the frozen table in order,
  * so the strict round trip doesn't retain a second complete snapshot. */
 private class SnapshotTable<K, V : Any>(expected: Map<K, V>?, private val same: (V, V) -> Boolean) {
     private val remaining = expected?.entries?.iterator()
@@ -42,6 +42,23 @@ internal fun ClassificationJson.readSnapshot(expected: ClassificationState? = nu
     val excluded = SnapshotTable(expected?.corrections) { a, b -> a.matchesOrdered(b) }
     val overrides = SnapshotTable(expected?.personCorrections) { a, b -> a.matchesOrdered(b) }
     val decisions = SnapshotTable(expected?.openLabelDecisions) { a, b -> a.matchesOrdered(b) }
+    readSnapshotRows(imported::add, excluded::add, overrides::add, decisions::add)
+    imported.finish()
+    excluded.finish()
+    overrides.finish()
+    decisions.finish()
+    return expected ?: ClassificationState(imported.rows, excluded.rows, overrides.rows, decisions.rows)
+}
+
+/** Share all v1 field and envelope checks. Each consumer must reject duplicate row keys
+ * and keep its result private until the entire input, including trailing bytes, is valid. */
+internal fun ClassificationJson.readSnapshotRows(
+    imported: (String, VideoClassification) -> Unit,
+    excluded: (VideoIdentity, Set<ClassificationLabel>) -> Unit,
+    overrides: (VideoIdentity, Set<PersonGroup>) -> Unit,
+    decisions: (VideoIdentity, Set<OpenLabelDecision>) -> Unit,
+    checkActive: () -> Unit = {},
+) {
     var version: Long? = null
     var hasImports = false
     var hasCorrections = false
@@ -52,6 +69,7 @@ internal fun ClassificationJson.readSnapshot(expected: ClassificationState? = nu
                 if (table == "classifications") hasImports = true
                 if (table == "corrections") hasCorrections = true
                 array(MAX_ROWS) {
+                    checkActive()
                     val fields = IdentityFields()
                     var labels: Set<ClassificationLabel>? = null
                     var groups: Set<PersonGroup>? = null
@@ -73,16 +91,16 @@ internal fun ClassificationJson.readSnapshot(expected: ClassificationState? = nu
                     when (table) {
                         "classifications" -> {
                             val row = VideoClassification(id, labels ?: unsupported(), groups.orEmpty(), tags)
-                            imported.add(id.mediaKey, row)
+                            imported(id.mediaKey, row)
                         }
                         "corrections" -> {
                             requireJson(!labels.isNullOrEmpty())
-                            excluded.add(id, labels.orEmpty())
+                            excluded(id, labels.orEmpty())
                         }
-                        "personCorrections" -> overrides.add(id, groups ?: unsupported())
+                        "personCorrections" -> overrides(id, groups ?: unsupported())
                         "openLabelDecisions" -> {
                             requireJson(choices.isNotEmpty())
-                            decisions.add(id, choices)
+                            decisions(id, choices)
                         }
                     }
                 }
@@ -92,11 +110,6 @@ internal fun ClassificationJson.readSnapshot(expected: ClassificationState? = nu
     }
     finish()
     requireJson(version == 1L && hasImports && hasCorrections)
-    imported.finish()
-    excluded.finish()
-    overrides.finish()
-    decisions.finish()
-    return expected ?: ClassificationState(imported.rows, excluded.rows, overrides.rows, decisions.rows)
 }
 
 private fun unsupported(): Nothing = invalidClassification("Unsupported or incomplete v1 snapshot")

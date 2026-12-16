@@ -69,17 +69,16 @@ internal class PrototypeBackup(
             val overhead = ClassificationBackupFormat.HEADER_BYTES + ClassificationBackupFormat.TAG_BYTES
             val size = Files.size(archive.toPath())
             require(size in (overhead + 1).toLong()..ClassificationBackupFormat.MAX_ARCHIVE_BYTES.toLong())
-            val plain = Files.newInputStream(archive.toPath(), NOFOLLOW_LINKS).use { cipher.decrypt(it) }
-            try {
-                // The envelope is authenticated. Reject lossy/unsupported v1 before staging it.
-                ClassificationJson(plain.inputStream()).readSnapshot()
-                scratch(archive) { snapshot ->
-                    Files.write(snapshot.toPath(), plain, CREATE_NEW)
-                    plain.fill(0)
-                    migration.migrate(snapshot, target)
+            scratch(archive) { snapshot ->
+                Files.newInputStream(archive.toPath(), NOFOLLOW_LINKS).use { input ->
+                    cipher.withDecrypted(input) { plain ->
+                        // Validate the complete snapshot before staging any bytes.
+                        ClassificationJson(plain).readSnapshot()
+                        plain.reset()
+                        Files.newOutputStream(snapshot.toPath(), CREATE_NEW).use { plain.copyTo(it) }
+                    }
                 }
-            } finally {
-                plain.fill(0)
+                migration.migrate(snapshot, target)
             }
         }
 

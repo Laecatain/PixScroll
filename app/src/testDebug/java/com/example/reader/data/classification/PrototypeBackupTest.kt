@@ -10,6 +10,7 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -87,6 +88,26 @@ class PrototypeBackupTest {
         assertEquals("candidate", source.readText())
         assertArrayEquals(a, archive.readBytes())
         only(source, archive, other, target)
+    }
+
+    @Test fun productionAndPrototypeRestoreEachOthersArchives() = runBlocking {
+        val source = file("source.json")
+        val storage = ClassificationStorage(source)
+        storage.save(state)
+        archive.outputStream().use { ClassificationRepository(storage).exportBackup(it, password()) }
+        val prototype = fake()
+        prototype.restore(archive, target, password())
+        assertTrue(reopened && state.matches(saved))
+
+        val other = file("prototype.pxbackup")
+        prototype.export(saved, other, password())
+        val restored = file("restored.json")
+        val repository = ClassificationRepository(ClassificationStorage(restored))
+        val preview = other.inputStream().use { repository.previewRestore(it, password()) }
+        assertFalse(restored.exists())
+        assertEquals(5, preview.addedCount)
+        assertTrue(repository.applyRestore(preview))
+        assertArrayEquals(source.readBytes(), restored.readBytes())
     }
 
     @Test fun wrongPasswordOrAuthenticatedFieldTamperCannotStartMigration() {

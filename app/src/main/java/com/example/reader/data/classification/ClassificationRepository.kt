@@ -59,27 +59,27 @@ class ClassificationRepository internal constructor(private val storage: Classif
     ): ClassificationRestorePreview = ClassificationBackupFormat.withPasswordSuspending(password) { cipher ->
         withContext(Dispatchers.IO) {
             val context = currentCoroutineContext()
-            val backup = cipher.decryptState(input) { context.ensureActive() }
-            context.ensureActive()
-            // Read a cold snapshot without publishing it. Mutation checks use the same lock.
-            val snapshot = mutex.withLock {
-                (if (loaded) state.value else storage.load()) to revision
+            val (snapshot, plan) = cipher.withDecrypted(input, { context.ensureActive() }) { plain ->
+                val base = mutex.withLock {
+                    (if (loaded) state.value else storage.load()) to revision
+                }
+                context.ensureActive()
+                base to planClassificationRestore(base.first, ClassificationJson(plain)) {
+                    context.ensureActive()
+                }
             }
-            val current = snapshot.first
-            val sourceRevision = snapshot.second
-            context.ensureActive()
-            val plan = planClassificationRestore(current, backup)
             context.ensureActive()
             checkClassificationCapacity(plan.state)
+            context.ensureActive()
             ClassificationRestorePreview(
                 owner = restoreOwner,
-                base = current,
-                merged = if (plan.addedCount == 0) current else plan.state,
-                revision = sourceRevision,
-                videoCount = backup.classifications.size,
-                correctionCount = backup.corrections.size,
-                personCorrectionCount = backup.personCorrections.size,
-                decisionCount = backup.openLabelDecisions.size,
+                base = snapshot.first,
+                merged = plan.state,
+                revision = snapshot.second,
+                videoCount = plan.videoCount,
+                correctionCount = plan.correctionCount,
+                personCorrectionCount = plan.personCorrectionCount,
+                decisionCount = plan.decisionCount,
                 addedCount = plan.addedCount,
                 conflictCount = plan.conflictCount,
                 unchangedCount = plan.unchangedCount,
@@ -99,14 +99,17 @@ class ClassificationRepository internal constructor(private val storage: Classif
             currentCoroutineContext().ensureActive()
             mutex.withLock {
                 currentCoroutineContext().ensureActive()
-                loadLocked()
-                if (preview.revision != revision || !state.value.matches(preview.base)) return@withLock false
+                if (preview.revision != revision) return@withLock false
+                // A cold read must stay private even if the preview is stale or saving fails.
+                val current = if (loaded) state.value else storage.load()
+                if (current !== preview.base && !current.matches(preview.base)) return@withLock false
                 currentCoroutineContext().ensureActive()
                 checkClassificationCapacity(preview.merged)
                 currentCoroutineContext().ensureActive()
                 // Save and in-memory publication are synchronous with no suspension between them.
                 storage.save(preview.merged)
                 mutableState.value = preview.merged
+                loaded = true
                 revision++
                 true
             }

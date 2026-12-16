@@ -26,58 +26,74 @@ class ClassificationRestorePreview internal constructor(
 
 internal data class ClassificationRestorePlan(
     val state: ClassificationState,
+    val videoCount: Int,
+    val correctionCount: Int,
+    val personCorrectionCount: Int,
+    val decisionCount: Int,
     val addedCount: Int,
     val conflictCount: Int,
     val unchangedCount: Int,
 )
 
-/**
- * Add-only merge. It never replaces, rekeys or removes a local row, so orphan edits,
- * explicit empty person-group overrides and rejected open-label decisions survive.
- * Rows are compared with ordered collection comparison, not Set/Map structural equality.
- */
-internal fun planClassificationRestore(
-    current: ClassificationState,
-    backup: ClassificationState,
-): ClassificationRestorePlan {
-    var added = 0
-    var conflict = 0
-    var unchanged = 0
+/** Existing rows can be discarded immediately after comparison. Their keys still have to
+ * participate in archive duplicate detection, even when the first occurrence conflicts. */
+private class RestoreTable<K, V : Any>(
+    private val local: Map<K, V>,
+    private val same: (V, V) -> Boolean,
+) {
+    private val seenLocal = hashSetOf<K>()
+    private val additions = linkedMapOf<K, V>()
+    var conflicts = 0
+        private set
+    val added get() = additions.size
+    val count get() = seenLocal.size + added
 
-    fun <K, V> add(
-        target: LinkedHashMap<K, V>,
-        incoming: Map<K, V>,
-        same: (local: V, archived: V) -> Boolean,
-    ) {
-        for ((key, value) in incoming) {
-            if (!target.containsKey(key)) {
-                target[key] = value
-                added++
-            } else if (same(target.getValue(key), value)) {
-                unchanged++
-            } else {
-                conflict++
-            }
+    fun accept(key: K, value: V) {
+        val prior = local[key]
+        if (prior == null) {
+            requireJson(additions.put(key, value) == null)
+            if (local.size + added > MAX_ROWS) throw ClassificationCapacityException(ClassificationLimit.ROWS)
+        } else {
+            requireJson(seenLocal.add(key))
+            if (!same(prior, value)) conflicts++
         }
     }
 
-    val classifications = LinkedHashMap(current.classifications)
-    val corrections = LinkedHashMap(current.corrections)
-    val personCorrections = LinkedHashMap(current.personCorrections)
-    val decisions = LinkedHashMap(current.openLabelDecisions)
-    add(classifications, backup.classifications) { local, archived -> local.matches(archived) }
-    add(corrections, backup.corrections) { local, archived -> local.matchesOrdered(archived) }
-    add(personCorrections, backup.personCorrections) { local, archived -> local.matchesOrdered(archived) }
-    add(decisions, backup.openLabelDecisions) { local, archived -> local.matchesOrdered(archived) }
+    fun merged(): Map<K, V> = when {
+        additions.isEmpty() -> local
+        local.isEmpty() -> additions
+        else -> local + additions
+    }
+}
+
+/** Only missing keys are appended, in archive order. Never replace or rebind local rows. */
+internal fun planClassificationRestore(
+    current: ClassificationState,
+    backup: ClassificationJson,
+    checkActive: () -> Unit = {},
+): ClassificationRestorePlan {
+    val videos = RestoreTable(current.classifications, VideoClassification::matches)
+    val corrections = RestoreTable(current.corrections) { a, b -> a.matchesOrdered(b) }
+    val people = RestoreTable(current.personCorrections) { a, b -> a.matchesOrdered(b) }
+    val decisions = RestoreTable(current.openLabelDecisions) { a, b -> a.matchesOrdered(b) }
+    backup.readSnapshotRows(videos::accept, corrections::accept, people::accept, decisions::accept, checkActive)
+    checkActive()
+    val tables = listOf(videos, corrections, people, decisions)
+    val added = tables.sumOf { it.added }
+    val conflicts = tables.sumOf { it.conflicts }
     return ClassificationRestorePlan(
-        current.updated(
-            classifications = classifications,
-            corrections = corrections,
-            personCorrections = personCorrections,
-            openLabelDecisions = decisions,
+        state = if (added == 0) current else current.updated(
+            classifications = videos.merged(),
+            corrections = corrections.merged(),
+            personCorrections = people.merged(),
+            openLabelDecisions = decisions.merged(),
         ),
+        videoCount = videos.count,
+        correctionCount = corrections.count,
+        personCorrectionCount = people.count,
+        decisionCount = decisions.count,
         addedCount = added,
-        conflictCount = conflict,
-        unchangedCount = unchanged,
+        conflictCount = conflicts,
+        unchangedCount = tables.sumOf { it.count } - added - conflicts,
     )
 }
