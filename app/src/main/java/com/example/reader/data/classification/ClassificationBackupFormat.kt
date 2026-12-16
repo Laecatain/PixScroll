@@ -2,8 +2,10 @@ package com.example.reader.data.classification
 
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.SequenceInputStream
 import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.util.Collections
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -66,28 +68,23 @@ internal class ClassificationBackupCipher internal constructor(private val passw
      */
     fun encrypt(state: ClassificationState, output: OutputStream, checkActive: () -> Unit = {}) {
         checkActive()
-        val plain = encodeClassificationState(state)
-        try {
-            val decoded = ClassificationJson(plain.inputStream()).readSnapshot()
-            require(state.matches(decoded)) { "Lossy classification snapshot" }
+        SnapshotBuffer().use { plain ->
+            writeClassificationState(plain, state)
+            checkActive()
+            plain.inputStream().use { ClassificationJson(it).readSnapshot(expected = state) }
             checkActive()
             val header = newHeader(plain.size)
             val cipher = cipher(Cipher.ENCRYPT_MODE, header)
             checkActive()
             output.write(header)
-            var offset = 0
-            while (offset < plain.size) {
+            plain.forEachChunk { bytes, length ->
                 checkActive()
-                val length = minOf(CHUNK_BYTES, plain.size - offset)
-                val encrypted = cipher.update(plain, offset, length)
+                val encrypted = cipher.update(bytes, 0, length)
                 if (encrypted != null && encrypted.isNotEmpty()) output.write(encrypted)
-                offset += length
             }
             checkActive()
             output.write(cipher.doFinal())
             output.flush()
-        } finally {
-            plain.fill(0)
         }
     }
 
@@ -181,7 +178,52 @@ internal class ClassificationBackupCipher internal constructor(private val passw
         const val SALT_BYTES = 16
         const val NONCE_BYTES = 12
         const val TAG_BYTES = 16
-        const val CHUNK_BYTES = 64 * 1024
         val DOMAIN = "PixScroll/classification/backup/v1\u0000".toByteArray(Charsets.US_ASCII)
+    }
+}
+
+/** The bounded v1 writer feeds the same blocks to strict validation and encryption.
+ * No growing array, full-size copy or plaintext file. Wipe even after a failed write. */
+private class SnapshotBuffer : OutputStream() {
+    private val blockSize = 64 * 1024
+    private val blocks = ArrayList<ByteArray>()
+    var size = 0
+        private set
+
+    private fun writableBlock(): ByteArray {
+        if (size % blockSize == 0) blocks.add(ByteArray(blockSize))
+        return blocks.last()
+    }
+
+    override fun write(value: Int) {
+        writableBlock()[size % blockSize] = value.toByte()
+        size++
+    }
+
+    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+        var copied = 0
+        while (copied < length) {
+            val position = size % blockSize
+            val count = minOf(length - copied, blockSize - position)
+            bytes.copyInto(writableBlock(), position, offset + copied, offset + copied + count)
+            size += count
+            copied += count
+        }
+    }
+
+    fun forEachChunk(action: (ByteArray, Int) -> Unit) {
+        blocks.forEachIndexed { i, bytes -> action(bytes, minOf(blockSize, size - i * blockSize)) }
+    }
+
+    fun inputStream(): InputStream {
+        val streams = ArrayList<InputStream>(blocks.size)
+        forEachChunk { bytes, length -> streams.add(bytes.inputStream(0, length)) }
+        return SequenceInputStream(Collections.enumeration(streams))
+    }
+
+    override fun close() {
+        blocks.forEach { it.fill(0) }
+        blocks.clear()
+        size = 0
     }
 }

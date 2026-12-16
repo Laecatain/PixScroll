@@ -1,6 +1,5 @@
 package com.example.reader.data.classification
 
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -27,7 +26,7 @@ internal class ClassificationStorage(private val file: File) {
         val temporary = File(parent, "${file.name}.new")
         try {
             temporary.outputStream().use { output ->
-                writeState(output, state)
+                writeClassificationState(output, state)
                 output.fd.sync()
             }
             Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -39,20 +38,13 @@ internal class ClassificationStorage(private val file: File) {
 
 /** Run the real v1 writer, including UTF-8 encoding and escaping, without copying or persisting its bytes. */
 internal fun checkClassificationCapacity(state: ClassificationState) {
-    writeState(object : OutputStream() {
+    writeClassificationState(object : OutputStream() {
         override fun write(value: Int) = Unit
         override fun write(bytes: ByteArray, offset: Int, length: Int) = Unit
     }, state)
 }
 
-/** Canonical v1 bytes, bounded by the same writer limits as the live store. Never persisting a copy. */
-internal fun encodeClassificationState(state: ClassificationState): ByteArray {
-    val output = ByteArrayOutputStream()
-    writeState(output, state)
-    return output.toByteArray()
-}
-
-private fun writeState(output: OutputStream, state: ClassificationState) {
+internal fun writeClassificationState(output: OutputStream, state: ClassificationState) {
     if (listOf(state.classifications, state.corrections, state.personCorrections, state.openLabelDecisions)
         .any { it.size > MAX_ROWS }
     ) {

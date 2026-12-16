@@ -76,6 +76,14 @@ class ClassificationState internal constructor(
         openLabelDecisions[identity].orEmpty().mapNotNull { it.acceptedName }.distinctBy(::openLabelKey),
     )
 
+    internal fun hasOpenLabels(identity: VideoIdentity, keys: Set<String>): Boolean {
+        if (keys.isEmpty()) return true
+        val decisions = openLabelDecisions[identity] ?: return false
+        if (decisions.size < keys.size) return false
+        val accepted = decisions.mapNotNullTo(hashSetOf()) { it.acceptedName?.let(::openLabelKey) }
+        return accepted.containsAll(keys)
+    }
+
     internal fun pendingOpenLabelsFor(identity: VideoIdentity): Set<String> {
         val decisions = openLabelDecisions[identity].orEmpty().mapTo(hashSetOf()) { openLabelKey(it.candidate) }
         val proposals = classifications[identity.mediaKey]?.takeIf { it.identity == identity }?.openTags.orEmpty()

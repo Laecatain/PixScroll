@@ -26,6 +26,7 @@ import com.example.reader.data.classification.ClassificationCapacityException
 import com.example.reader.data.classification.ClassificationImportPreview
 import com.example.reader.data.classification.ImportContentException
 import com.example.reader.data.classification.contentChecks
+import com.example.reader.data.classification.openLabelKey
 import com.example.reader.data.classification.ClassificationLabel
 import com.example.reader.data.classification.ClassificationRepository
 import com.example.reader.data.classification.ClassificationRestorePreview
@@ -197,12 +198,10 @@ fun VideoClassificationScreen(
         rows.flatMap { it.second.personGroups }.distinct().sortedWith(compareBy({ it.reportId }, { it.localId }))
     }
     val openLabels = remember(rows, saved) {
-        rows.flatMap { saved.openLabelsFor(it.first) }.sorted().associateBy { it.lowercase(java.util.Locale.ROOT) }
+        rows.flatMap { saved.openLabelsFor(it.second.identity) }.sorted().associateBy(::openLabelKey)
     }
     val visible = remember(rows, saved, selected, selectedOpenLabels, group, query) {
-        rows.filter { (item, result) -> result.labels.containsAll(selected) &&
-            saved.openLabelsFor(item).map { it.lowercase(java.util.Locale.ROOT) }.containsAll(selectedOpenLabels) &&
-            (group == null || group in result.personGroups) && item.name.contains(query.trim(), ignoreCase = true) }
+        filterClassificationRows(rows, saved, selected, selectedOpenLabels, group, query)
     }
 
     Scaffold(topBar = { TopAppBar(title = { Text("视频标签实验") }, navigationIcon = {

@@ -161,6 +161,56 @@ class ClassificationBackupRepositoryTest {
         assertFalse(target.applyRestore(again))
     }
 
+    @Test fun `strict export check rejects missing extra reordered and changed rows`() {
+        val expected = fullState()
+        fun verify(state: ClassificationState) {
+            val output = ByteArrayOutputStream()
+            writeClassificationState(output, state)
+            ClassificationJson(output.toByteArray().inputStream()).readSnapshot(expected)
+        }
+        verify(expected)
+        for (changed in listOf(
+            expected.updated(classifications = emptyMap()),
+            expected.updated(corrections = expected.corrections + (id to labels)),
+            expected.updated(corrections = mapOf(orphan to labels.reversed().toSet())),
+            expected.updated(personCorrections = emptyMap()),
+            expected.updated(personCorrections = expected.personCorrections.entries.reversed().associate { it.toPair() }),
+            expected.updated(openLabelDecisions = mapOf(orphan to setOf(OpenLabelDecision("Zed", "Changed")))),
+        )) {
+            assertThrows(ClassificationFormatException::class.java) { verify(changed) }
+        }
+    }
+
+    @Test fun `backup preserves a split UTF8 character and an exact final block`() = runBlocking {
+        val block = 64 * 1024
+        fun snapshot(prefix: Int, suffix: Int): ClassificationState {
+            val corrections = (0..17).associate { index ->
+                val directory = when (index) {
+                    8 -> "x".repeat(prefix) + "山"
+                    17 -> "x".repeat(suffix)
+                    else -> "x".repeat(7800)
+                }
+                id.copy(mediaKey = "test:$index", stamp = stamp.copy(path = "/${directory}dir/a.mp4")) to labels
+            }
+            return ClassificationState(corrections = corrections)
+        }
+        fun bytes(state: ClassificationState) = ByteArrayOutputStream().also {
+            writeClassificationState(it, state)
+        }.toByteArray()
+        val initial = bytes(snapshot(0, 0))
+        val prefix = block - 1 - initial.indexOfFirst { it < 0 }
+        val state = snapshot(prefix, 2 * block - initial.size - prefix)
+        val expected = bytes(state)
+        assertEquals(2 * block, expected.size)
+        assertEquals("山", String(expected, block - 1, 3, Charsets.UTF_8))
+        val archive = archiveOf(state, "boundary")
+        assertEquals(expected.size + ClassificationBackupFormat.HEADER_BYTES + ClassificationBackupFormat.TAG_BYTES,
+            archive.size)
+        val (targetFile, target) = live()
+        assertTrue(target.applyRestore(target.previewRestore(archive.inputStream(), password())))
+        assertArrayEquals(expected, targetFile.readBytes())
+    }
+
     @Test fun `add only plan keeps local conflicts and never rekeys or drops orphan edits`() {
         val unchanged = VideoClassification(VideoIdentity("k2", stamp), emptySet(), emptySet())
         val localConflict = VideoClassification(id, setOf(ClassificationLabel.HD), emptySet())

@@ -17,13 +17,31 @@ internal fun <T> Set<T>.matchesOrdered(other: Set<T>): Boolean = toList() == oth
 private fun <T> Map<VideoIdentity, Set<T>>.matches(other: Map<VideoIdentity, Set<T>>) =
     keys.toList() == other.keys.toList() && all { (key, values) -> values.matchesOrdered(other.getValue(key)) }
 
-// The live reader skips extensions, coalesces tags and treats missing files as empty.
-// Use the same bounded parser and field validators, but reject anything we could lose.
-internal fun ClassificationJson.readSnapshot(): ClassificationState {
-    val imported = linkedMapOf<String, VideoClassification>()
-    val excluded = linkedMapOf<VideoIdentity, Set<ClassificationLabel>>()
-    val overrides = linkedMapOf<VideoIdentity, Set<PersonGroup>>()
-    val decisions = linkedMapOf<VideoIdentity, Set<OpenLabelDecision>>()
+/** Restore builds a new table. Export checks each row against the frozen table in order,
+ * so the strict round trip doesn't retain a second complete snapshot. */
+private class SnapshotTable<K, V : Any>(expected: Map<K, V>?, private val same: (V, V) -> Boolean) {
+    private val remaining = expected?.entries?.iterator()
+    val rows = linkedMapOf<K, V>()
+
+    fun add(key: K, value: V) {
+        if (remaining == null) {
+            requireJson(rows.put(key, value) == null)
+        } else {
+            requireJson(remaining.hasNext())
+            val entry = remaining.next()
+            requireJson(key == entry.key && same(entry.value, value))
+        }
+    }
+
+    fun finish() = requireJson(remaining?.hasNext() != true)
+}
+
+/** Strictly decode v1, or return [expected] after verifying every table and nested collection. */
+internal fun ClassificationJson.readSnapshot(expected: ClassificationState? = null): ClassificationState {
+    val imported = SnapshotTable(expected?.classifications, VideoClassification::matches)
+    val excluded = SnapshotTable(expected?.corrections) { a, b -> a.matchesOrdered(b) }
+    val overrides = SnapshotTable(expected?.personCorrections) { a, b -> a.matchesOrdered(b) }
+    val decisions = SnapshotTable(expected?.openLabelDecisions) { a, b -> a.matchesOrdered(b) }
     var version: Long? = null
     var hasImports = false
     var hasCorrections = false
@@ -55,11 +73,17 @@ internal fun ClassificationJson.readSnapshot(): ClassificationState {
                     when (table) {
                         "classifications" -> {
                             val row = VideoClassification(id, labels ?: unsupported(), groups.orEmpty(), tags)
-                            requireJson(imported.put(id.mediaKey, row) == null)
+                            imported.add(id.mediaKey, row)
                         }
-                        "corrections" -> requireJson(!labels.isNullOrEmpty() && excluded.put(id, labels.orEmpty()) == null)
-                        "personCorrections" -> requireJson(overrides.put(id, groups ?: unsupported()) == null)
-                        "openLabelDecisions" -> requireJson(choices.isNotEmpty() && decisions.put(id, choices) == null)
+                        "corrections" -> {
+                            requireJson(!labels.isNullOrEmpty())
+                            excluded.add(id, labels.orEmpty())
+                        }
+                        "personCorrections" -> overrides.add(id, groups ?: unsupported())
+                        "openLabelDecisions" -> {
+                            requireJson(choices.isNotEmpty())
+                            decisions.add(id, choices)
+                        }
                     }
                 }
             }
@@ -68,7 +92,11 @@ internal fun ClassificationJson.readSnapshot(): ClassificationState {
     }
     finish()
     requireJson(version == 1L && hasImports && hasCorrections)
-    return ClassificationState(imported, excluded, overrides, decisions)
+    imported.finish()
+    excluded.finish()
+    overrides.finish()
+    decisions.finish()
+    return expected ?: ClassificationState(imported.rows, excluded.rows, overrides.rows, decisions.rows)
 }
 
 private fun unsupported(): Nothing = invalidClassification("Unsupported or incomplete v1 snapshot")
