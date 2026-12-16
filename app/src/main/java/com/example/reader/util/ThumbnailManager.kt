@@ -11,7 +11,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
-import com.example.reader.util.VideoCoverStrategy
+import coil.request.Parameters
+import com.example.reader.data.model.MediaItem
+
+/** Coil adds parameter values to its URI-based memory key, including the source revision. */
+internal fun MediaItem.videoFrameParameters(strategy: VideoCoverStrategy): Parameters =
+    Parameters.Builder()
+        .set("video_cover_strategy", strategy.name)
+        .set("video_revision", "$dateModified:$size")
+        .build()
+
+/** A previously backfilled path can refer to a different strategy or an evicted file. */
+internal fun ThumbnailManager.gridThumbnailTarget(item: MediaItem, strategy: VideoCoverStrategy): File? =
+    if (item.isVideo && item.folderPath.isNotBlank()) {
+        getThumbFile(item.folderPath, item.dateModified, item.size, strategy)
+    } else null
+
+internal fun File.isUsableThumbnail(): Boolean = isFile && length() > 0L
 
 /**
  * 视频缩略图管理器：L1 内存缓存 + L2 磁盘缓存。

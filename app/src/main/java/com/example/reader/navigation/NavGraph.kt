@@ -127,8 +127,8 @@ fun NavGraph(navController: NavHostController) {
             MediaGridScreen(
                 parentId = parentId,
                 mediaType = mediaType,
-                onImageClick = { index ->
-                    navController.navigate(Routes.reader(parentId, index, rawMediaType))
+                onImageClick = { index, targetUri ->
+                    navController.navigate(Routes.reader(parentId, index, rawMediaType, targetUri))
                 },
                 onVideoClick = { path, thumbnailPath ->
                     launchOpenVideo(localScope, context, videoPlayerPreference, autoRouteHighRes, Uri.parse(path), thumbnailPath, navController)

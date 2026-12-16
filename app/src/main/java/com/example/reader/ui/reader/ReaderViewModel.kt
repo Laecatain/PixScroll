@@ -279,48 +279,26 @@ class ReaderViewModel(
 
         mediaLoadJob = viewModelScope.launch {
             try {
-                var isFirstEmission = true
-                val prevState = _state.value
-                val prevUri = prevState.mediaItems.getOrNull(prevState.currentIndex)?.uri?.toString()
+                // Only the first open uses the navigation target. Later refreshes follow the reader.
+                val openingTarget = targetUri?.takeIf { _state.value.isLoading && it.isNotBlank() }
 
                 repository.getMediaByFolder(
                     parentId = parentId,
                     sortMode = mode,
                     sortOrder = order,
                     mediaType = mediaType
-                ).collect { items ->
-                    if (generation != currentGeneration || isFrozen) return@collect
-                    val folderName = items.firstOrNull()?.folderPath
-                        ?.substringBeforeLast("/")?.substringAfterLast("/") ?: ""
-                    val reconciledIndex = if (isFirstEmission) {
-                        isFirstEmission = false
-                        if (prevState.mediaItems.isEmpty()) {
-                            val targetIndex = targetUri?.let { uri ->
-                                items.indexOfFirst { it.uri?.toString() == uri }.takeIf { it >= 0 }
-                            }
-                            (targetIndex ?: prevState.currentIndex)
-                                .coerceIn(0, (items.size - 1).coerceAtLeast(0))
-                        } else {
-                            val found = prevUri?.let { uri ->
-                                items.indexOfFirst { it.uri?.toString() == uri }
-                                    .takeIf { it >= 0 }
-                            }
-                            found ?: prevState.currentIndex
-                                .coerceIn(0, (items.size - 1).coerceAtLeast(0))
-                        }
-                    } else {
-                        val curIndex = _state.value.currentIndex
-                        val curUri = _state.value.mediaItems.getOrNull(curIndex)?.uri?.toString()
-                        val found = curUri?.let { uri ->
-                            items.indexOfFirst { it.uri?.toString() == uri }
-                                .takeIf { it >= 0 }
-                        }
-                        found ?: curIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
-                    }
+                ).collectReaderPages(
+                    openingTarget = openingTarget,
+                    key = { it.uri?.toString() },
+                    currentIndex = { _state.value.currentIndex },
+                    currentItems = { _state.value.mediaItems },
+                ) { items, index ->
+                    if (generation != currentGeneration || isFrozen) return@collectReaderPages
                     _state.value = _state.value.copy(
                         mediaItems = items,
-                        currentIndex = reconciledIndex,
-                        folderName = folderName,
+                        currentIndex = index,
+                        folderName = items.firstOrNull()?.folderPath
+                            ?.substringBeforeLast("/")?.substringAfterLast("/") ?: "",
                         isLoading = false
                     )
                 }

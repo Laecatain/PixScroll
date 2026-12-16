@@ -32,7 +32,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
-import coil.request.Parameters
+import com.example.reader.util.videoFrameParameters
 import coil.size.Size
 import com.example.reader.data.model.MediaItem
 import com.example.reader.ui.theme.ThemeState
@@ -134,6 +134,7 @@ fun PagerReader(
     ) {
         HorizontalPager(
             state = pagerState,
+            key = { page -> mediaItems[page].uri ?: page },
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
@@ -146,7 +147,8 @@ fun PagerReader(
         ) { page ->
             val item = mediaItems[page]
             if (item.isVideo) {
-                PagerVideoItem(item = item, onClick = { onVideoClick(item) }, screenWidthPx = screenWidthPx, screenHeightPx = screenHeightPx)
+                PagerVideoItem(item = item, onClick = { onVideoClick(item) }, screenWidthPx = screenWidthPx,
+                    screenHeightPx = screenHeightPx, videoCoverStrategy = videoCoverStrategy)
             } else {
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -157,7 +159,6 @@ fun PagerReader(
                         ImageRequest.Builder(context)
                             .data(item.uri)
                             .size(Size(screenWidthPx.toInt(), screenHeightPx.toInt()))
-                            .parameters(Parameters.Builder().set("video_cover_strategy", videoCoverStrategy.name).build())
                             .crossfade(150)
                             .memoryCachePolicy(CachePolicy.ENABLED)
                             .diskCachePolicy(CachePolicy.ENABLED)
@@ -285,13 +286,13 @@ private fun androidx.compose.ui.input.pointer.PointerEvent.panChange(): Offset {
 }
 
 @Composable
-private fun PagerVideoItem(item: MediaItem, onClick: () -> Unit, screenWidthPx: Float, screenHeightPx: Float, videoCoverStrategy: VideoCoverStrategy = VideoCoverStrategy.EXACT_1S) {
+private fun PagerVideoItem(item: MediaItem, onClick: () -> Unit, screenWidthPx: Float, screenHeightPx: Float, videoCoverStrategy: VideoCoverStrategy) {
     val context = LocalContext.current
-    val model = remember(item.uri, screenWidthPx, screenHeightPx) {
+    val model = remember(item.uri, item.dateModified, item.size, screenWidthPx, screenHeightPx, videoCoverStrategy) {
         ImageRequest.Builder(context)
             .data(item.uri)
             .size(Size(screenWidthPx.toInt(), screenHeightPx.toInt()))
-            .parameters(Parameters.Builder().set("video_cover_strategy", videoCoverStrategy.name).build())
+            .parameters(item.videoFrameParameters(videoCoverStrategy))
             .crossfade(150)
             .memoryCachePolicy(CachePolicy.ENABLED)
             .diskCachePolicy(CachePolicy.ENABLED)
