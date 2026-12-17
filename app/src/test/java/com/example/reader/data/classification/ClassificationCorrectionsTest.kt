@@ -247,8 +247,8 @@ class ClassificationCorrectionsTest {
         val repo = repository()
         repo.import(report(row(original, FIRST), scoped = true), listOf(original))
         val group = repo.groups(id).single()
-        assertTrue(repo.removePersonGroup(id, group))
-        assertFalse(repo.removePersonGroup(id, group))
+        assertTrue(repo.removePersonGroup(id, group, listOf(original)))
+        assertFalse(repo.removePersonGroup(id, group, listOf(original)))
         val rekeyed = original.copy(mediaKey = "file:///Movies/clip1.mp4")
         val next = report(row(original, SECOND), scoped = true)
         repo.import(next, listOf(rekeyed))
@@ -258,6 +258,59 @@ class ClassificationCorrectionsTest {
         reopened.import(report(row(replaced, FIRST), scoped = true), listOf(replaced))
         assertEquals(1, reopened.groups(replaced.identity()!!).size)
         assertTrue(reopened.state.value.personCorrections.containsKey(rekeyed.identity()!!))
+    }
+
+    @Test fun `playback and removal require one fresh exact media identity and never follow a rotated URI`() = runBlocking {
+        val original = video(1)
+        val id = original.identity()!!
+        val repo = repository()
+        repo.import(report(row(original, FIRST), scoped = true), listOf(original))
+        val group = repo.groups(id).single()
+        val before = file.readBytes()
+        val other = video(2)
+        val replacement = original.copy(stamp = other.stamp)
+        for (latest in listOf(
+            emptyList(), listOf(other), listOf(original.copy(mediaKey = "content://media/3")),
+            listOf(replacement), listOf(original.copy(isVideo = false)),
+            listOf(original.copy(stamp = original.stamp.copy(path = "/new/clip1.mp4"))),
+            listOf(original.copy(stamp = original.stamp.copy(size = 201))),
+            listOf(original.copy(stamp = original.stamp.copy(dateModified = 101))),
+            listOf(original, original), listOf(replacement, original),
+            listOf(original, original.copy(isVideo = false)),
+        )) {
+            assertNull(id.verifiedItem(latest) { it })
+            assertFalse(repo.removePersonGroup(id, group, latest))
+            assertArrayEquals(before, file.readBytes())
+            assertEquals(setOf(group), repo.groups(id))
+        }
+        val refreshed = original.copy(width = 1080)
+        val latest = listOf(other, refreshed)
+        assertTrue(id.verifiedItem(latest) { it } === refreshed)
+        assertTrue(repo.removePersonGroup(id, group, latest))
+        assertTrue(repository().also { it.load() }.groups(id).isEmpty())
+    }
+
+    @Test fun `a scope alone cannot clear groups and explicit candidates apply per matched video`() = runBlocking {
+        val a = video(1)
+        val b = video(2)
+        val repo = repository()
+        val inventory = listOf(a, b)
+        repo.import(report(row(a, FIRST), row(b, FIRST), scoped = true), inventory)
+        val old = repo.groups(a.identity()!!).single()
+        val rotated = a.copy(mediaKey = "content://media/3")
+        val latest = listOf(rotated, b)
+        val legacy = ""","reportId":"0123456789ab4def89ab0123456789ab"}"""
+        val rule = row(a).substringBefore("\"labels\"") + """"labels":[{"id":"TRAVEL"}]}"""
+        repo.import(report(rule).dropLast(1) + legacy, latest)
+        assertEquals(setOf(old), repo.groups(rotated.identity()!!))
+        repo.import(report(row(a), row(b, SECOND), scoped = true), latest)
+        assertEquals(setOf(old), repo.groups(rotated.identity()!!))
+        assertEquals(SECOND, repo.groups(b.identity()!!).single().localId)
+        val clear = row(a).dropLast(1) + ""","personGroupCandidates":[]}"""
+        repo.import(report(clear, row(b, FIRST)).dropLast(1) + legacy, latest)
+        val reopened = repository().also { it.load() }
+        assertTrue(reopened.groups(rotated.identity()!!).isEmpty())
+        assertEquals(FIRST, reopened.groups(b.identity()!!).single().localId)
     }
 
     @Test fun `manual merge and split produce local memberships that never admit new batch videos`() = runBlocking {
@@ -274,16 +327,23 @@ class ClassificationCorrectionsTest {
         val first = repo.groups(aId).single()
         val second = repo.groups(cId).single()
         assertNotEquals(first, second)
-        assertFalse(repo.mergePersonGroups(setOf(first)))
-        assertFalse(repo.mergePersonGroups(setOf(first, second), eligible = setOf(aId, bId)))
-        assertFalse(repo.splitPersonGroup(first, setOf(aId), eligible = setOf(aId)))
-        assertTrue(repo.mergePersonGroups(setOf(first, second)))
+        assertFalse(repo.mergePersonGroups(setOf(first), inventory))
+        assertFalse(repo.mergePersonGroups(setOf(first, second), listOf(a, b)))
+        assertFalse(repo.splitPersonGroup(first, setOf(aId), listOf(a)))
+        val before = file.readBytes()
+        for (duplicate in listOf(a, a.copy(isVideo = false), a.copy(stamp = b.stamp))) {
+            assertFalse(repo.mergePersonGroups(setOf(first, second), inventory + duplicate))
+            assertFalse(repo.splitPersonGroup(first, setOf(aId), inventory + duplicate))
+            assertFalse(repo.splitPersonGroup(first, setOf(bId), inventory + duplicate))
+            assertArrayEquals(before, file.readBytes())
+        }
+        assertTrue(repo.mergePersonGroups(setOf(first, second), inventory))
         val merged = repo.groups(aId).single()
         assertEquals(PersonGroup.LOCAL_GROUP, merged.localId)
         assertEquals(setOf(merged), repo.groups(cId))
-        assertFalse(repo.splitPersonGroup(merged, setOf(aId, bId, cId)))
-        assertFalse(repo.splitPersonGroup(merged, setOf(cId, dId)))
-        assertTrue(repo.splitPersonGroup(merged, setOf(cId)))
+        assertFalse(repo.splitPersonGroup(merged, setOf(aId, bId, cId), inventory))
+        assertFalse(repo.splitPersonGroup(merged, setOf(cId, dId), inventory))
+        assertTrue(repo.splitPersonGroup(merged, setOf(cId), inventory))
         val remaining = repo.groups(aId).single()
         val moved = repo.groups(cId).single()
         assertEquals(PersonGroup.LOCAL_GROUP, moved.localId)
@@ -309,7 +369,7 @@ class ClassificationCorrectionsTest {
         repo.import(report(row(a)), listOf(rotated, b))
         assertFalse(repo.state.value.classifications.containsKey(a.mediaKey))
         assertEquals(setOf(group), repo.groups(rotated.identity()!!))
-        assertFalse(repo.splitPersonGroup(group, setOf(rotated.identity()!!, b.identity()!!)))
+        assertFalse(repo.splitPersonGroup(group, setOf(rotated.identity()!!, b.identity()!!), listOf(rotated, b)))
     }
 
     @Test fun `shared desktop fixture updates only valid rows and preserves multi-person corrections`() = runBlocking {
@@ -318,7 +378,7 @@ class ClassificationCorrectionsTest {
         val second = inventory[1].identity()!!
         val twoGroups = row(inventory[1], FIRST).replace("\"$FIRST\"", "\"$FIRST\",\"$SECOND\"")
         repo.import(report(twoGroups, scoped = true), inventory)
-        assertTrue(repo.removePersonGroup(second, repo.groups(second).single { it.localId == FIRST }))
+        assertTrue(repo.removePersonGroup(second, repo.groups(second).single { it.localId == FIRST }, inventory))
         val remaining = repo.groups(second).single()
         assertEquals(SECOND, remaining.localId)
         val preview = checkNotNull(ClassificationCorrectionsTest::class.java.getResourceAsStream("/classification/interop-v1.json")).use {

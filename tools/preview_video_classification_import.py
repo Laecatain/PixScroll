@@ -10,9 +10,9 @@ from collections import Counter
 from pathlib import Path
 
 if __package__:
-    from .video_manifest_io import digest_field, media_key as identity, read_json, validate_rows
+    from .video_manifest_io import MAX_VIDEO_ROWS, digest_field, media_key as identity, read_json, validate_rows
 else:
-    from video_manifest_io import digest_field, media_key as identity, read_json, validate_rows
+    from video_manifest_io import MAX_VIDEO_ROWS, digest_field, media_key as identity, read_json, validate_rows
 
 
 # Android ClassificationLabel includes legacy fixed visual IDs as well as current outputs.
@@ -63,7 +63,28 @@ def _person_scope(result):
 
 
 def _bounded_string(value, limit):
-    return isinstance(value, str) and len(value.encode('utf-16-le')) <= 2 * limit
+    return (isinstance(value, str) and len(value) <= limit
+            and (value.isascii() or len(value.encode('utf-16-le')) <= 2 * limit))
+
+
+def report_objects(value, depth=0):
+    """Count objects while enforcing Android's container and string limits, even in skipped fields."""
+    if isinstance(value, dict):
+        if depth >= 24 or len(value) > 128:
+            raise ValueError('Object exceeds Android JSON depth or member limit')
+        count = 1
+        for key, child in value.items():
+            if not _bounded_string(key, 16384):
+                raise ValueError('Key exceeds Android JSON string limit')
+            count += report_objects(child, depth + 1)
+        return count
+    if isinstance(value, list):
+        if depth >= 24 or len(value) > MAX_VIDEO_ROWS:
+            raise ValueError('Array exceeds Android JSON depth or length limit')
+        return sum(report_objects(child, depth + 1) for child in value)
+    if isinstance(value, str) and not _bounded_string(value, 16384):
+        raise ValueError('String exceeds Android JSON limit')
+    return 0
 
 
 def _check_frames(visual, field):
@@ -163,6 +184,12 @@ def signature(row):
 
 
 def preview(videos, result, *, require_labels=False):
+    outcome, _ = preview_and_count(videos, result, require_labels=require_labels)
+    return outcome
+
+
+def preview_and_count(videos, result, *, require_labels=False):
+    """Return the normal preview and the batch index's object count in one structural pass."""
     if not isinstance(result, dict) or type(result.get("schemaVersion")) is not int or result["schemaVersion"] != 1:
         raise ValueError("unsupported classification schemaVersion")
     records = result.get("results")
@@ -170,6 +197,7 @@ def preview(videos, result, *, require_labels=False):
         validate_rows(rows, field)
         if not all(isinstance(row, dict) for row in rows):
             raise ValueError(f"expected objects in {field}")
+    object_count = report_objects(result)
     scope = _person_scope(result)
     by_key, by_signature = {}, {}
     trusted = [digest_field(video, 'sha256') for video in videos]
@@ -215,7 +243,7 @@ def preview(videos, result, *, require_labels=False):
         row.pop("videoIndex", None)
         row.pop("method", None)
     counts = Counter(row["status"] for row in report)
-    return {"counts": dict(counts), "records": report}
+    return {"counts": dict(counts), "records": report}, object_count
 
 
 def main():

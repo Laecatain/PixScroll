@@ -216,10 +216,10 @@ fun NavGraph(navController: NavHostController) {
         }
 
         composable(Routes.VIDEO_CLASSIFICATION) {
-            val localScope = rememberCoroutineScope()
             VideoClassificationScreen(app.classificationRepository, app.mediaRepository,
                 onBack = { navController.safePopBackStack() },
-                onPlay = { uri -> launchOpenVideo(localScope, context, videoPlayerPreference, autoRouteHighRes, uri, null, navController) })
+                // Keep the optional resolution probe inside the verified action's cancellation scope.
+                onPlay = { uri -> openVideo(context, videoPlayerPreference, autoRouteHighRes, uri, null, navController) })
         }
 
         composable(Routes.ABOUT) {
@@ -271,8 +271,8 @@ private fun launchOpenVideo(
  * auto-route probe failure (so the user is never stranded).
  *
  * Suspend because the metadata probe runs on Dispatchers.IO (MediaMetadataRetriever
- * can stall on bad files / slow SD cards — review C1). Call sites use
- * [launchOpenVideo] which wraps in a per-destination scope + try/catch.
+ * can stall on bad files / slow SD cards — review C1). Classification awaits this
+ * directly in its media action. Other callers use [launchOpenVideo].
  *
  * Requires an Activity `context` — startActivity() from a non-Activity
  * context needs FLAG_ACTIVITY_NEW_TASK and would still break the chooser UX.

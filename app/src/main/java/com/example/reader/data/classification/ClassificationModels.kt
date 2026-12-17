@@ -183,13 +183,18 @@ internal fun MediaItem.inventoryRow(): InventoryRow {
 }
 internal fun MediaItem.videoIdentity(): VideoIdentity? = inventoryRow().identity()
 
+// A user action must target the exact visible row. Never follow an import-style
+// stamp fallback or ignore a second, even malformed, row claiming the same URI.
+internal inline fun <T> VideoIdentity.verifiedItem(inventory: List<T>, row: (T) -> InventoryRow): T? =
+    inventory.singleOrNull { row(it).mediaKey == mediaKey }?.takeIf { row(it).identity() == this }
+
 internal enum class VisualUpdate { ABSENT, PARTIAL, REPLACE }
 
 internal data class ReportRow(
     val mediaKey: String?,
     val stamp: VideoStamp,
     val labels: Set<ClassificationLabel>,
-    val groupIds: Set<String>,
+    val groupIds: Set<String>?, // Missing leaves previous groups alone. An explicit [] can clear them.
     val openTags: Set<OpenTag> = emptySet(),
     val noFrames: Boolean = false,
     val visualUpdate: VisualUpdate = VisualUpdate.ABSENT,

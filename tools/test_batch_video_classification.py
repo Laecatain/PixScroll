@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from tools import batch_video_classification as batch
+from tools.preview_video_classification_import import preview
 
 
 class BatchTest(TestCase):
@@ -67,7 +68,7 @@ class BatchTest(TestCase):
             raw = (self.out / entry['file']).read_bytes()
             self.assertEqual((len(raw), sha256(raw).hexdigest()), (entry['bytes'], entry['sha256']))
             report = json.loads(raw)
-            self.assertEqual({'MATCHED': entry['rows']}, batch.preview(self.rows, report, require_labels=True)['counts'])
+            self.assertEqual({'MATCHED': entry['rows']}, preview(self.rows, report, require_labels=True)['counts'])
         for target in (self.manifest, self.out):
             with self.assertRaises(SystemExit):
                 self.run_cli('rules', target)
@@ -86,6 +87,70 @@ class BatchTest(TestCase):
         part.rename(self.root / 'moved.json')
         with self.assertRaisesRegex(ValueError, 'Missing'):
             batch.verify(self.out)
+
+    def test_batch_rejects_both_person_scope_aliases_even_without_group_rows(self):
+        self.out.mkdir()
+        part = self.out / batch.filename(1)
+        scope = 'a' * 32
+        for mode in ('rules', 'visual'):
+            row = batch.classify(self.rows[0])
+            if mode == 'visual':
+                row['visualAnalysis'] = dict(status='ANALYZED', requestedFrames=1, sampledFrames=1,
+                                             tags=[], openTags=[])
+            report = dict(schemaVersion=1, results=[row])
+            plain = batch.encode(report)
+            entry = batch.describe(part.name, plain, mode, set(), set(), [])
+            index = batch.index_for(mode, ['done'], [entry], [False])
+            part.write_bytes(plain)
+            self.index.write_bytes(batch.encode(index))
+            self.assertEqual(1, batch.verify(self.out)['resultRows'])
+
+            for fields in (dict(reportId=scope), dict(personGrouping=dict(scope=scope))):
+                with self.subTest(mode=mode, field=next(iter(fields))):
+                    # Keep the index consistent so only the batch contract can reject the scope.
+                    scoped = dict(report, **fields)
+                    raw = batch.encode(scoped)
+                    entry.update(bytes=len(raw), sha256=sha256(raw).hexdigest(), objects=batch.objects(scoped))
+                    part.write_bytes(raw)
+                    self.index.write_bytes(batch.encode(index))
+                    with self.assertRaisesRegex(ValueError, 'Invalid report'):
+                        batch.verify(self.out)
+
+                    # Standalone reports still accept both legitimate person scope spellings.
+                    scoped['results'] = [dict(row, personGroupCandidates=['face-group-0001'])]
+                    self.assertEqual({'MATCHED': 1}, preview(self.rows, scoped, require_labels=True)['counts'])
+
+    def test_ignored_report_fields_obey_android_limits_in_preview_and_batch(self):
+        row = batch.classify(self.rows[0])
+        # The root object, results array and row already consume three levels.
+        nested = 'leaf'
+        for i in range(21):
+            nested = [nested] if i % 2 else {'next': nested}
+        text = '😀' * 8192
+        members = {str(i): i for i in range(128)}
+        array = [0] * 50000
+        for field, valid, invalid in (
+            ('depth', nested, [nested]),
+            ('members', members, dict(members, extra=True)),
+            ('array', array, array + [0]),
+            ('key', {text: 1}, {text + 'x': 1}),
+            ('string', text, text + 'x'),
+        ):
+            with self.subTest(field=field):
+                report = dict(schemaVersion=1, results=[dict(row, extra=valid)])
+                self.assertEqual({'MATCHED': 1}, preview(self.rows, report, require_labels=True)['counts'])
+                entry = batch.describe('part.json', batch.encode(report), 'rules', set(), set(), [])
+                self.assertEqual(1, entry['rows'])
+                report['results'][0]['extra'] = invalid
+                with self.assertRaises(ValueError):
+                    preview(self.rows, report, require_labels=True)
+                with self.assertRaises(ValueError):
+                    batch.describe('part.json', batch.encode(report), 'rules', set(), set(), [])
+
+        # These limits are report-specific, not constraints on unrelated manifest metadata.
+        video = dict(self.rows[0], extra=text + 'x')
+        report = dict(schemaVersion=1, results=[row])
+        self.assertEqual({'MATCHED': 1}, preview([video], report, require_labels=True)['counts'])
 
     def test_no_index_on_late_failure(self):
         self.rows[-1]['height'] = 'invalid'

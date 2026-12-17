@@ -144,7 +144,8 @@ def cached_analysis(value, frames, *, adaptive=False):
             return None
         safe[key] = {'id': key, 'displayName': TAGS[key], 'supportFrames': count,
                      'status': 'SUGGESTED' if count >= 2 else 'REVIEW'}
-    candidates = value.get('openTags', [])
+    # Only an explicit empty list confirms the absence of open candidates.
+    candidates = value.get('openTags')
     if not isinstance(candidates, list) or len(candidates) > 8:
         return None
     names = {}

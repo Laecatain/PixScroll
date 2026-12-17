@@ -48,7 +48,7 @@ internal fun readReport(input: InputStream): ClassificationReport {
         invalidClassification("Conflicting report UUIDs")
     }
     val scope = personScope ?: reportId
-    if (scope == null && rows.any { it.groupIds.isNotEmpty() }) {
+    if (scope == null && rows.any { !it.groupIds.isNullOrEmpty() }) {
         invalidClassification("Person groups require a report UUID")
     }
     return ClassificationReport(scope, rows)
@@ -89,7 +89,7 @@ private fun ClassificationJson.reportRow(): ReportRow {
     var labels: Set<ClassificationLabel>? = null
     var visualLabels = emptySet<ClassificationLabel>()
     var openTags = emptySet<OpenTag>()
-    var groupIds = emptySet<String>()
+    var groupIds: Set<String>? = null
     var visualStatus: String? = null
     val frames = VisualFrames()
     var desktopSha256: String? = null

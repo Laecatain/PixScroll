@@ -9,7 +9,7 @@ import sys
 
 from . import analyze_video_visuals as visual
 from .classify_video_manifest import CLASSIFIER_VERSION, classify
-from .preview_video_classification_import import preview, signature
+from .preview_video_classification_import import preview_and_count, report_objects as objects, signature
 from .video_manifest_io import (MAX_JSON_BYTES, MAX_JSON_OBJECTS, MAX_VIDEO_ROWS,
                                 media_key, parse_json_bytes, read_json, validate_rows)
 from .video_queue import run_queue
@@ -17,16 +17,6 @@ from .video_queue import run_queue
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
-
-
-def objects(value):
-    if isinstance(value, dict):
-        return 1 + sum(map(objects, value.values()))
-    if isinstance(value, list):
-        return sum(map(objects, value))
-    if isinstance(value, str) and len(value.encode('utf-16-le')) > 2 * 16384:
-        raise ValueError('String exceeds Android JSON limit')
-    return 0
 
 
 def check_identities(rows, keys, stamps):
@@ -50,7 +40,7 @@ def packages(header, rows):
     base = objects(header)
     data, count, total = bytearray(prefix), 0, base
     for row in rows:
-        raw, cost = encode(row), objects(row)
+        raw, cost = encode(row), objects(row, depth=2)  # Report root and results array.
         if overhead + len(raw) > MAX_JSON_BYTES or base + cost > MAX_JSON_OBJECTS:
             raise ValueError('Single result exceeds report limits')
         if count and (count >= MAX_VIDEO_ROWS or total + cost > MAX_JSON_OBJECTS or
@@ -109,12 +99,14 @@ def filename(number):
 
 def describe(name, data, mode, keys, stamps, partial_flags):
     report = parse_json_bytes(data)
-    if not isinstance(report, dict) or 'personGrouping' in report:
+    # Both spellings declare a person scope. Batch packages never carry person grouping.
+    if not isinstance(report, dict) or 'personGrouping' in report or 'reportId' in report:
         raise ValueError(f'Invalid report: {name}')
     rows = report.get('results')
     validate_rows(rows, 'results')
     check_identities(rows, keys, stamps)
-    if not rows or preview(rows, report, require_labels=True)['counts'] != {'MATCHED': len(rows)}:
+    outcome, object_count = preview_and_count(rows, report, require_labels=True)
+    if not rows or outcome['counts'] != {'MATCHED': len(rows)}:
         raise ValueError(f'Non-importable results: {name}')
     partial = 0
     for row in rows:
@@ -127,7 +119,7 @@ def describe(name, data, mode, keys, stamps, partial_flags):
             partial += status == 'LIMITED_SAMPLE'
         partial_flags.append(row.get('visualAnalysis', {}).get('status') == 'LIMITED_SAMPLE')
     return dict(file=name, bytes=len(data), sha256=sha256(data).hexdigest(), rows=len(rows),
-                objects=objects(report), partial=partial)
+                objects=object_count, partial=partial)
 
 
 def index_for(mode, states, parts, partial_flags):

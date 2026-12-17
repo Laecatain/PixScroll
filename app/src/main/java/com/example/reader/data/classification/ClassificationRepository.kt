@@ -159,28 +159,37 @@ class ClassificationRepository internal constructor(private val storage: Classif
         return withContext(Dispatchers.IO) { commitRows(preview, latest.map(MediaItem::inventoryRow)) }
     }
 
-    suspend fun removePersonGroup(item: MediaItem, group: PersonGroup): Boolean =
-        item.videoIdentity()?.let { removePersonGroup(it, group) } ?: false
-
-    internal suspend fun removePersonGroup(identity: VideoIdentity, group: PersonGroup): Boolean = editState { current ->
+    internal suspend fun removePersonGroup(
+        identity: VideoIdentity, group: PersonGroup, inventory: List<InventoryRow>,
+    ): Boolean = editState { current ->
+        if (!identity.visibleIn(inventory)) return@editState null
         val groups = current.classificationFor(identity)?.personGroups ?: return@editState null
         if (group !in groups) return@editState null
         current.updated(personCorrections = current.personCorrections + (identity to immutableSet(groups - group)))
     }
 
-    /** Replace selected groups' current memberships with a device-local group. No future reports join it. */
-    suspend fun mergePersonGroups(groups: Set<PersonGroup>, inventory: List<MediaItem>): Boolean =
-        mergePersonGroups(groups, inventory.mapNotNull(MediaItem::videoIdentity).toSet())
+    // Never silently collapse duplicate URIs or let a malformed second row hide a collision.
+    private fun uniqueMembers(inventory: List<InventoryRow>): Map<String, VideoIdentity?>? {
+        val byKey = hashMapOf<String, VideoIdentity?>()
+        for (row in inventory) {
+            val key = row.mediaKey ?: continue
+            if (key in byKey) return null
+            byKey[key] = row.identity()
+        }
+        return byKey
+    }
 
-    internal suspend fun mergePersonGroups(groups: Set<PersonGroup>, eligible: Set<VideoIdentity>? = null): Boolean {
+    /** Replace selected groups' current memberships with a device-local group. No future reports join it. */
+    internal suspend fun mergePersonGroups(groups: Set<PersonGroup>, inventory: List<InventoryRow>): Boolean {
         val selected = groups.toSet()
         if (selected.size < 2) return false
         return editState { current ->
+            val eligible = uniqueMembers(inventory) ?: return@editState null
             val found = hashSetOf<PersonGroup>()
             val local = PersonGroup.local()
             val corrections = current.personCorrections.toMutableMap()
             for (entry in current.classifications.values) {
-                if (eligible != null && entry.identity !in eligible) continue
+                if (eligible[entry.identity.mediaKey] != entry.identity) continue
                 val effective = current.personCorrections[entry.identity] ?: entry.personGroups
                 val removed = effective.filter { it in selected }
                 if (removed.isNotEmpty()) {
@@ -193,17 +202,17 @@ class ClassificationRepository internal constructor(private val storage: Classif
     }
 
     /** Move the selected subset of a group's videos to a new device-local group. */
-    suspend fun splitPersonGroup(group: PersonGroup, items: List<MediaItem>, inventory: List<MediaItem>): Boolean =
-        splitPersonGroup(group, items.map { it.videoIdentity() ?: return false }.toSet(),
-            inventory.mapNotNull(MediaItem::videoIdentity).toSet())
-
-    internal suspend fun splitPersonGroup(group: PersonGroup, identities: Set<VideoIdentity>, eligible: Set<VideoIdentity>? = null): Boolean {
+    internal suspend fun splitPersonGroup(
+        group: PersonGroup, identities: Set<VideoIdentity>, inventory: List<InventoryRow>,
+    ): Boolean {
         val moving = identities.toSet()
-        if (moving.isEmpty() || (eligible != null && !eligible.containsAll(moving))) return false
+        if (moving.isEmpty()) return false
         return editState { current ->
+            val eligible = uniqueMembers(inventory) ?: return@editState null
             val local = PersonGroup.local()
             val corrections = current.personCorrections.toMutableMap()
             for (identity in moving) {
+                if (eligible[identity.mediaKey] != identity) return@editState null
                 val groups = current.classificationFor(identity)?.personGroups ?: return@editState null
                 if (group !in groups) return@editState null
                 corrections[identity] = immutableSet(groups - group + local)
@@ -211,7 +220,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
             val remaining = PersonGroup.local()
             var hasRemaining = false
             for (entry in current.classifications.values) {
-                if (entry.identity in moving || (eligible != null && entry.identity !in eligible)) continue
+                if (entry.identity in moving || eligible[entry.identity.mediaKey] != entry.identity) continue
                 val groups = current.personCorrections[entry.identity] ?: entry.personGroups
                 if (group in groups) {
                     // Both sides become local membership; neither can pick up future candidates.
@@ -240,7 +249,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
 
     // Unlike import, review must never follow a stamp to a different URI.
     private fun VideoIdentity.visibleIn(inventory: List<InventoryRow>): Boolean =
-        inventory.singleOrNull { it.mediaKey == mediaKey }?.identity() == this
+        verifiedItem(inventory) { it } != null
 
     internal suspend fun fixedLabelReview(
         identity: VideoIdentity, inventory: List<InventoryRow>,
@@ -334,6 +343,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
             mutex.withLock {
                 loadLocked()
                 val next = transform(state.value) ?: return@withLock false
+                currentCoroutineContext().ensureActive()
                 updateLocked(next)
                 true
             }
@@ -367,7 +377,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
         if (plan.matched.isEmpty()) return ClassificationImportPreview(previewOwner, report, plan)
         // Read a cold snapshot without publishing it. Confirmation always recomputes under the write lock.
         val current = if (loaded) state.value else storage.load()
-        val merged = merge(current, report, plan, index)
+        val merged = merge(current, plan, index)
         val limit = try {
             checkClassificationCapacity(merged.state)
             null
@@ -388,7 +398,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
             if (currentPlan != preview.plan) return@withContext false
             mutex.withLock {
                 loadLocked()
-                val merged = merge(state.value, preview.report, currentPlan, index)
+                val merged = merge(state.value, currentPlan, index)
                 checkClassificationCapacity(merged.state)
                 currentCoroutineContext().ensureActive()
                 updateLocked(merged.state)
@@ -399,7 +409,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
     private data class Merge(val state: ClassificationState, val protectedCount: Int)
 
     private fun merge(
-        current: ClassificationState, report: ClassificationReport, plan: ImportPlan, index: InventoryIndex,
+        current: ClassificationState, plan: ImportPlan, index: InventoryIndex,
     ): Merge {
         val priorByTarget = current.classifications.values.mapNotNull { prior ->
             val target = (index.resolve(prior.identity.mediaKey, prior.identity.stamp) as? InventoryIndex.Match.Found)
@@ -414,7 +424,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
             if (prior.identity.mediaKey != key) retiredKeys += prior.identity.mediaKey
             val mode = plan.visualUpdates.getValue(key)
             val protectGroups = mode == VisualUpdate.PARTIAL && prior.personGroups.isNotEmpty()
-            val groups = if (report.personScope == null || protectGroups) prior.personGroups else next.personGroups
+            val groups = if (key !in plan.groupUpdates || protectGroups) prior.personGroups else next.personGroups
             // v1 does not persist provenance or frame quality. Only the independent visual IDs
             // and open candidates prove a prior visual result. Treat that result conservatively.
             val protectVisual = mode != VisualUpdate.REPLACE &&

@@ -7,6 +7,7 @@ internal data class ImportPlan(
     val statuses: List<ImportStatus>,
     val visualUpdates: Map<String, VisualUpdate> = emptyMap(),
     val contentChecks: Map<VideoIdentity, String> = emptyMap(),
+    val groupUpdates: Set<String> = emptySet(),
 ) {
     val unmatchedCount: Int = statuses.count { it == ImportStatus.UNMATCHED }
     val conflictCount: Int = statuses.count { it == ImportStatus.CONFLICT }
@@ -47,6 +48,7 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
     val matched = linkedMapOf<String, VideoClassification>()
     val visualUpdates = mutableMapOf<String, VisualUpdate>()
     val contentChecks = linkedMapOf<VideoIdentity, String>()
+    val groupUpdates = hashSetOf<String>()
     val statuses = ArrayList<ImportStatus>(report.rows.size)
     for ((i, row) in report.rows.withIndex()) {
         val resolution = resolutions[i]
@@ -66,7 +68,10 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
                 visualUpdates[resolution.identity.mediaKey] = row.visualUpdate
                 row.phoneSha256?.let { contentChecks[resolution.identity] = it }
                 val scope = report.personScope
-                val groups = if (scope == null) emptySet() else immutableSet(row.groupIds.map { PersonGroup(scope, it) })
+                val groups = if (scope == null || row.groupIds == null) emptySet() else {
+                    groupUpdates += resolution.identity.mediaKey
+                    immutableSet(row.groupIds.map { PersonGroup(scope, it) })
+                }
                 matched[resolution.identity.mediaKey] = VideoClassification(resolution.identity, row.labels, groups, row.openTags)
                 ImportStatus.MATCHED
             }
@@ -74,7 +79,7 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
             InventoryIndex.Match.Unmatched -> ImportStatus.UNMATCHED
         }
     }
-    return ImportPlan(matched, statuses, visualUpdates, contentChecks)
+    return ImportPlan(matched, statuses, visualUpdates, contentChecks, groupUpdates)
 }
 
 /** Re-key corrections only when there is a single proven current target and a single original owner. */

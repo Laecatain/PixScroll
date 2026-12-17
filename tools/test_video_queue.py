@@ -2,6 +2,7 @@
 from contextlib import closing, redirect_stderr
 from hashlib import sha256
 from io import StringIO
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -110,6 +111,21 @@ class TestVideoQueue(unittest.TestCase):
             db.execute("UPDATE video_queue SET analysis='{' ")
         run_queue(self.work[:1], self.config, self.process, self.db)
         self.assertEqual(['0', '0'], self.calls)
+
+    def test_missing_open_tags_rebuilt_once_then_explicit_empty_reused(self):
+        config = dict(self.config, sampling='adaptive-v1')
+        work = self.work[:1]
+        initial = run_queue(work, config, self.process, self.db)
+        self.assertEqual([], initial[0]['visualAnalysis']['openTags'])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            cached = json.loads(db.execute('SELECT analysis FROM video_queue').fetchone()[0])
+            del cached['openTags']
+            db.execute('UPDATE video_queue SET analysis=?', (json.dumps(cached),))
+        self.calls.clear()
+        self.assertEqual(initial, run_queue(work, config, self.process, self.db))
+        self.assertEqual(['0'], self.calls)
+        self.assertEqual(initial, run_queue(work, config, self.process, self.db))
+        self.assertEqual(['0'], self.calls)
 
     def test_reject_unowned_files_without_changes(self):
         with self.assertRaises(ValueError):

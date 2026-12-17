@@ -22,6 +22,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.reader.data.classification.ClassificationCapacityException
 import com.example.reader.data.classification.ClassificationImportPreview
 import com.example.reader.data.classification.ImportContentException
@@ -31,6 +34,9 @@ import com.example.reader.data.classification.ClassificationLabel
 import com.example.reader.data.classification.ClassificationRepository
 import com.example.reader.data.classification.ClassificationRestorePreview
 import com.example.reader.data.classification.PersonGroup
+import com.example.reader.data.classification.VideoIdentity
+import com.example.reader.data.classification.inventoryRow
+import com.example.reader.data.classification.verifiedItem
 import com.example.reader.data.model.MediaItem
 import com.example.reader.data.repository.MediaRepository
 import kotlinx.coroutines.CancellationException
@@ -45,13 +51,19 @@ fun VideoClassificationScreen(
     repository: ClassificationRepository,
     media: MediaRepository,
     onBack: () -> Unit,
-    onPlay: (Uri) -> Unit,
+    onPlay: suspend (Uri) -> Unit,
 ) {
     val context = LocalContext.current
     val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
     val saved by repository.state.collectAsState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var resumed by remember { mutableStateOf(false) }
     var inventory by remember { mutableStateOf(emptyList<MediaItem>()) }
+    var inventoryVersion by remember { mutableLongStateOf(0L) }
+    var needsRefresh by remember { mutableStateOf(true) }
+    var savedLoaded by remember(repository) { mutableStateOf(false) }
+    var mediaAction by remember { mutableStateOf<Job?>(null) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var capacityError by remember { mutableStateOf<String?>(null) }
@@ -65,7 +77,7 @@ fun VideoClassificationScreen(
     var editing by remember { mutableStateOf<MediaItem?>(null) }
     var correctingPeople by remember { mutableStateOf(false) }
     var reviewingOpen by remember { mutableStateOf(false) }
-    var selectedPeopleVideos by remember { mutableStateOf(emptySet<Uri>()) }
+    var selectedPeopleVideos by remember { mutableStateOf(emptySet<VideoIdentity>()) }
     var mergingWith by remember { mutableStateOf<PersonGroup?>(null) }
     var selectedOpenLabels by remember { mutableStateOf(emptySet<String>()) }
     var selected by remember { mutableStateOf(emptySet<ClassificationLabel>()) }
@@ -127,18 +139,101 @@ fun VideoClassificationScreen(
         backupDestination = null
     }
 
-    LaunchedEffect(media, repository) {
-        runOperation { repository.load(); inventory = media.classificationInventory() }
+    fun clearInventory() {
+        inventory = emptyList()
+        selectedPeopleVideos = emptySet()
+        mergingWith = null
+        fingerprintDialog = null
+    }
+
+    fun invalidateInventory() {
+        inventoryVersion++
+        if (mediaAction != null && resumed) message = "媒体库已变化，请核对最新结果后重试。"
+        mediaAction?.cancel()
+        clearInventory()
+        needsRefresh = true
+    }
+
+    // Cancel only the actions tied to a displayed video. Document pickers intentionally
+    // leave the page, and their callbacks still need the pending export or backup state.
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> resumed = true
+                Lifecycle.Event.ON_PAUSE -> {
+                    resumed = false
+                    invalidateInventory()
+                }
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(media) { media.mediaStoreChanges.collect { invalidateInventory() } }
+
+    suspend fun refreshInventory(loadSaved: Boolean = false): List<MediaItem> {
+        val version = inventoryVersion
+        try {
+            // Exporting a media inventory must still work if the classification store is unreadable.
+            if (loadSaved) {
+                repository.load()
+                savedLoaded = true
+            }
+            val latest = media.classificationInventory()
+            currentCoroutineContext().ensureActive()
+            check(version == inventoryVersion)
+            inventory = latest
+            // A picker result can arrive before the initial load after recreation.
+            needsRefresh = !savedLoaded
+            return latest
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (version == inventoryVersion) {
+                clearInventory()
+                needsRefresh = false
+            }
+            throw failure
+        }
+    }
+
+    // A background refresh never acquires the operation slot needed by a picker result.
+    LaunchedEffect(media, repository, resumed, inventoryVersion, busy, editing) {
+        if (!resumed || !needsRefresh || busy || editing != null) return@LaunchedEffect
+        try {
+            refreshInventory(loadSaved = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (message == null) message = "无法读取视频或分类记录，请检查权限后刷新。"
+        }
+    }
+
+    fun runMediaAction(block: suspend (List<MediaItem>) -> Unit) {
+        val version = inventoryVersion
+        runOperation {
+            if (!resumed || version != inventoryVersion) return@runOperation
+            mediaAction = currentCoroutineContext().job
+            try {
+                block(refreshInventory())
+            } finally {
+                mediaAction = null
+            }
+        }
+    }
+
+    fun runPeopleAction(block: suspend (List<InventoryRow>) -> Unit) = runMediaAction { latest ->
+        block(withContext(Dispatchers.Default) { latest.map(MediaItem::inventoryRow) })
     }
 
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri?.scheme == ContentResolver.SCHEME_CONTENT) runOperation {
-            val latest = media.classificationInventory()
+            val latest = refreshInventory()
             val count = withContext(Dispatchers.IO) {
                 val output = resolver.openOutputStream(uri, "wt") ?: error("Unavailable output")
                 output.use { repository.exportInventory(it, latest) }
             }
-            inventory = latest
             message = "已导出 $count 条视频元数据，不包含视频或画面。"
         }
     }
@@ -166,12 +261,11 @@ fun VideoClassificationScreen(
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri?.scheme == ContentResolver.SCHEME_CONTENT) runOperation {
             preview = null
-            val latest = media.classificationInventory()
+            val latest = refreshInventory()
             preview = withContext(Dispatchers.IO) {
                 val input = resolver.openInputStream(uri) ?: error("Unavailable input")
                 input.use { repository.previewImport(it, latest) }
             }
-            inventory = latest
         }
     }
     // The password dialog opens only after these pickers return. The destination is checked and
@@ -215,16 +309,15 @@ fun VideoClassificationScreen(
                 TextButton(enabled = !busy, onClick = { export.launch("pixscroll-videos.json") }) { Text("导出清单") }
                 TextButton(enabled = !busy, onClick = {
                     runOperation {
-                        inventory = media.classificationInventory()
-                        val batches = repository.inventoryBatches(inventory)
+                        val batches = repository.inventoryBatches(refreshInventory())
                         if (batches.isEmpty()) message = "没有可验证的视频。" else fingerprintDialog = batches
                     }
                 }) { Text("导出指纹清单") }
                 TextButton(enabled = !busy, onClick = { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }) { Text("预检结果") }
-                TextButton(enabled = !busy, onClick = { runOperation { repository.load(); inventory = media.classificationInventory() } }) { Text("刷新") }
+                TextButton(enabled = !busy, onClick = { runOperation { refreshInventory(loadSaved = true) } }) { Text("刷新") }
                 TextButton(enabled = !busy, onClick = { reset = true }) { Text("清除数据") }
             }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (busy || needsRefresh && editing == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             message?.let { Text(it) }
             OutlinedTextField(query, { query = it }, label = { Text("文件名") }, singleLine = true,
                 modifier = Modifier.fillMaxWidth())
@@ -263,16 +356,14 @@ fun VideoClassificationScreen(
                     TextButton(onClick = { correctingPeople = !correctingPeople; selectedPeopleVideos = emptySet() }) { Text("人物组纠错") }
                     if (correctingPeople) {
                         // Changing a filter can hide previously checked rows. Never move hidden videos.
-                        val canSplit = selectedPeopleVideos.isNotEmpty() && visible.any { (item, _) ->
-                            item.uri in selectedPeopleVideos
+                        val canSplit = selectedPeopleVideos.isNotEmpty() && visible.any { (_, classification) ->
+                            classification.identity in selectedPeopleVideos
                         }
                         TextButton(enabled = !busy && canSplit, onClick = {
-                            val itemsToMove = visible.mapNotNull { (item, _) ->
-                                item.takeIf { it.uri in selectedPeopleVideos }
+                            val itemsToMove = visible.mapNotNullTo(hashSetOf()) { (_, classification) ->
+                                classification.identity.takeIf { it in selectedPeopleVideos }
                             }
-                            runOperation {
-                                val latest = media.classificationInventory()
-                                inventory = latest
+                            runPeopleAction { latest ->
                                 message = if (repository.splitPersonGroup(current, itemsToMove, latest)) {
                                     group = null; selectedPeopleVideos = emptySet(); "已拆分人物组。"
                                 } else "请选择组内一部分视频。"
@@ -296,19 +387,32 @@ fun VideoClassificationScreen(
                         }
                         Text((fixed + open).joinToString(" · "))
                         if (correctingPeople && group != null && item.uri != null) {
-                            val uri = item.uri
+                            val identity = classification.identity
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Checkbox(uri in selectedPeopleVideos, { checked ->
-                                    selectedPeopleVideos = if (checked) selectedPeopleVideos + uri else selectedPeopleVideos - uri
+                                Checkbox(identity in selectedPeopleVideos, { checked ->
+                                    selectedPeopleVideos = if (checked) selectedPeopleVideos + identity else selectedPeopleVideos - identity
                                 }, enabled = !busy)
                                 TextButton(enabled = !busy, onClick = {
                                     val currentGroup = group ?: return@TextButton
-                                    runOperation { if (repository.removePersonGroup(item, currentGroup)) message = "已移出人物组。" }
+                                    runPeopleAction { currentRows ->
+                                        message = if (repository.removePersonGroup(identity, currentGroup, currentRows)) {
+                                            "已移出人物组。"
+                                        } else "视频或分组已变化，未移出。"
+                                    }
                                 }) { Text("移出当前组") }
                             }
                         }
                         Row {
-                            TextButton(enabled = item.uri != null, onClick = { item.uri?.let(onPlay) }) { Text("播放") }
+                            TextButton(enabled = !busy && item.uri != null, onClick = {
+                                runMediaAction { latest ->
+                                    val uri = withContext(Dispatchers.Default) {
+                                        classification.identity.verifiedItem(latest, MediaItem::inventoryRow)?.uri
+                                    }
+                                    currentCoroutineContext().ensureActive()
+                                    if (uri != null && resumed) onPlay(uri)
+                                    else message = "视频已变化或无法核验，未播放。"
+                                }
+                            }) { Text("播放") }
                             TextButton(enabled = !busy, onClick = { editing = item; reviewingOpen = false }) { Text("纠正标签") }
                         }
                     }
@@ -344,13 +448,12 @@ fun VideoClassificationScreen(
             }, confirmButton = {
                 TextButton(enabled = selectedRows != null && !busy, onClick = {
                     fingerprintDialog = null
-                    runOperation {
+                    runMediaAction { latest ->
                         hashing = currentCoroutineContext().job
                         try {
-                            val latest = media.classificationInventory()
-                            inventory = latest
                             val data = repository.prepareFingerprintExport(latest, batch, checkNotNull(selectedRows))
                             currentCoroutineContext().ensureActive()
+                            mediaAction = null // The picker itself pauses this page.
                             pendingExport = data
                             saveFingerprint.launch("pixscroll-fingerprints-$batch.json")
                         } catch (cancelled: CancellationException) {
@@ -395,14 +498,12 @@ fun VideoClassificationScreen(
             },
             confirmButton = { TextButton(enabled = !busy && canSave, onClick = {
                 preview = null
-                runOperation {
-                    val latest = media.classificationInventory()
-                    inventory = latest
+                runMediaAction { latest ->
                     if (checks > 0) hashing = currentCoroutineContext().job
                     val applied = try {
                         repository.applyImport(report, latest) {
                             hashing = null
-                            media.classificationInventory().also { inventory = it }
+                            refreshInventory()
                         }
                     } finally { hashing = null }
                     message = if (applied) "已保存 ${report.matchedCount} 条结果。" else "匹配结果已变化，请重新预检。"
@@ -416,9 +517,7 @@ fun VideoClassificationScreen(
                 items(groups.filterNot { it == source }) { target ->
                     TextButton(enabled = !busy, onClick = {
                         mergingWith = null
-                        runOperation {
-                            val latest = media.classificationInventory()
-                            inventory = latest
+                        runPeopleAction { latest ->
                             message = if (repository.mergePersonGroups(setOf(source, target), latest)) {
                                 group = null; selectedPeopleVideos = emptySet(); "已合并为本机人物组。"
                             } else "无法合并当前所选组。"

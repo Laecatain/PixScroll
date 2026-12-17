@@ -98,6 +98,21 @@ class QueueCliTest(unittest.TestCase):
             self.assertEqual(fresh, self.invoke('rechecked.json', '--previous', str(inconsistent)))
             self.assertEqual(4, sampler.call_count)
 
+    def test_previous_reanalyzes_only_the_row_missing_open_tags(self):
+        with patch.object(cli, 'sample_frames', return_value=[1, 2, 3]) as sampler:
+            previous = self.invoke('initial.json')
+            del previous['results'][0]['visualAnalysis']['openTags']
+            damaged = self.root / 'damaged.json'
+            damaged.write_text(json.dumps(previous), encoding='utf-8')
+            sampler.reset_mock()
+            self.tagger.tags.return_value = (set(), ('纸伞',))
+            fresh = self.invoke('fresh.json', '--previous', str(damaged))
+            sampler.assert_called_once()
+        first, second = fresh['results']
+        self.assertEqual([dict(name='纸伞', supportFrames=3)], first['visualAnalysis']['openTags'])
+        self.assertEqual([], second['visualAnalysis']['openTags'])
+        self.assertEqual(previous['results'][1], second)
+
     def test_bad_digest_isolated_and_all_fail_no_report(self):
         (self.root / 'a.mp4').write_bytes(b'xxxxx')
         report = self.invoke('one.json', '--adaptive', *self.queue)
