@@ -24,7 +24,11 @@ class ClassificationQualityTest {
     )
     private data class Score(val correct: Int, val extra: Int, val missed: Int, val exact: Int)
 
-    private fun score(state: ClassificationState, omit: Map<Int, ClassificationLabel> = emptyMap()): Score {
+    private fun score(
+        state: ClassificationState,
+        omit: Map<Int, ClassificationLabel> = emptyMap(),
+        supplement: Map<Int, ClassificationLabel> = emptyMap(),
+    ): Score {
         var correct = 0
         var extra = 0
         var missed = 0
@@ -33,6 +37,7 @@ class ClassificationQualityTest {
             val n = index + 1
             val labels = checkNotNull(state.classificationFor(id(n))).labels
             val predicted = labels.filterTo(mutableSetOf()) { it != UNKNOWN && it != omit[n] }
+            supplement[n]?.let { predicted.add(it) }
             correct += predicted.intersect(expected).size
             extra += (predicted - expected).size
             missed += (expected - predicted).size
@@ -73,6 +78,10 @@ class ClassificationQualityTest {
         assertTrue(repo.reviewOpenLabel(id(6), "小地图", "小地图"))
         val corrected = storage.load()
         assertEquals(Score(11, 0, 1, 7), score(corrected))
+        // Test-only projection. A manual addition must affect just one identity.
+        assertEquals(Score(12, 0, 0, 8), score(corrected, supplement = mapOf(6 to GAMEPLAY)))
+        assertEquals(Score(11, 1, 1, 6), score(corrected, supplement = mapOf(7 to GAMEPLAY)))
+        assertEquals(Score(11, 0, 1, 7), score(storage.load()))
         assertEquals(setOf("油纸伞"), corrected.openLabelsFor(id(1)))
         assertTrue(corrected.pendingOpenLabelsFor(id(2)).isEmpty())
         assertTrue(corrected.openLabelsFor(id(2)).isEmpty())
