@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 
 from .analyze_video_visuals import VIDEO_SUFFIXES
-from .video_manifest_io import read_json, validate_rows
+from .preview_video_classification_import import FIXED_LABEL_IDS, preview_and_count, report_objects, signature
+from .video_manifest_io import MAX_JSON_OBJECTS, MAX_VIDEO_ROWS, read_json, validate_rows
+from .visual_video_tags import TAGS, normalize_open_label
 
 
 def inventory(root):
@@ -21,50 +23,92 @@ def inventory(root):
     return dict(schemaVersion=1, scope='desktop-only', videos=rows)
 
 
+def _text(value, field, limit=16384):
+    if not isinstance(value, str) or len(value.encode('utf-16-le')) > 2 * limit:
+        raise ValueError(f'invalid {field}')
+    return value
+
+
+def _objects(items, field, limit):
+    validate_rows(items, field, limit=limit)
+    if not all(isinstance(item, dict) for item in items):
+        raise ValueError(f'expected objects in {field}')
+    return items
+
+
+def _labels(row, visual, scoped):
+    # Keep the three namespaces distinct even for legacy or hand-written reports.
+    for source, field in ((row, 'labels'), (visual, 'tags')):
+        for tag in _objects(source.get(field, []), field, len(FIXED_LABEL_IDS)):
+            key = _text(tag.get('id'), field + '.id', 64)
+            yield ('fixed', key), TAGS.get(key, key)
+    for tag in _objects(visual.get('openTags', []), 'openTags', 8):
+        name = normalize_open_label(_text(tag.get('name'), 'openTags.name', 256))
+        if name:
+            yield ('open', name.lower()), name + '（候选）'
+    groups = row.get('personGroupCandidates', [])
+    validate_rows(groups, 'personGroupCandidates', limit=64)
+    if scoped:
+        for group in groups:
+            yield ('person', _text(group, 'person group', 32)), group
+
+
+def report_data(report):
+    if not isinstance(report, dict):
+        raise ValueError('expected a report object')
+    rows = _objects(report.get('results'), 'results', MAX_VIDEO_ROWS)
+    # With no inventory, preview can still validate v1 and detect repeated source
+    # keys (including skipped rows). It cannot establish any phone matches.
+    try:
+        checks, objects = preview_and_count([], report, require_labels=True)
+    except ValueError:
+        # Desktop-only reports can lack an Android envelope or matching fields.
+        checks, objects = None, report_objects(report)
+    if objects > MAX_JSON_OBJECTS:
+        raise ValueError('too many JSON objects')
+    grouping = report.get('personGrouping', {})
+    if not isinstance(grouping, dict):
+        raise ValueError('expected a personGrouping object')
+    scoped = bool(grouping.get('scope') or report.get('reportId'))
+    labels, ids, cards = [], {}, []
+    for i, row in enumerate(rows):
+        visual = row.get('visualAnalysis', {})
+        if not isinstance(visual, dict):
+            raise ValueError('expected a visualAnalysis object')
+        name = _text(row.get('name', ''), 'name', 1024)
+        status = visual.get('status')
+        no_frames = status == 'NO_FRAMES'
+        if status is None:
+            status = row.get('status')
+            status = status if status in ('AUTO', 'REVIEW') else ''
+        elif status not in ('ANALYZED', 'LIMITED_SAMPLE', 'NO_FRAMES'):
+            status = '未知画面分析状态'
+        if checks and checks['records'][i]['status'] == 'DUPLICATE_RESULT':
+            kind = 'duplicate'
+        elif no_frames:
+            kind = 'skipped'
+        elif checks and signature(row):
+            kind = 'candidate'
+        else:
+            kind = 'desktop'
+        if no_frames:
+            cards.append((name, status, kind, []))
+            continue
+        own = {}
+        for key, title in _labels(row, visual, scoped):
+            if key not in ids:
+                ids[key] = len(labels)
+                labels.append(title)
+            own[ids[key]] = None
+        cards.append((name, status, kind, list(own)))
+    return dict(rows=cards, labels=labels, validReport=checks is not None)
+
+
 def report_html(report):
-    rows = report.get('results')
-    validate_rows(rows, 'results', limit=2000)
-    cards, choices = [], set()
-    scope = (report.get('personGrouping') or {}).get('scope')
-    for row in rows:
-        visual = row.get('visualAnalysis') or {}
-        labels = {str(tag['id']): str(tag['id']) for tag in (row.get('labels') or []) if tag.get('id')}
-        for tag in visual.get('tags', []):
-            labels[str(tag['id'])] = str(tag.get('displayName') or tag['id'])
-        for tag in visual.get('openTags', []):
-            if isinstance(tag, dict) and isinstance(tag.get('name'), str):
-                name = tag['name']
-                labels['open:' + name.lower()] = name + '（候选）'
-        if scope:
-            labels.update({f'person:{scope}:{group}': str(group) for group in row.get('personGroupCandidates', [])})
-        choices.update(labels.items())
-        data = escape(json.dumps(list(labels), ensure_ascii=False), quote=True)
-        title = escape(str(row.get('name', '')))
-        detail = escape(' · '.join(labels.values()))
-        status = escape(str(visual.get('status', row.get('status', ''))))
-        cards.append(f'<li data-tags="{data}"><strong>{title}</strong><br>{detail}<br><small>{status}</small></li>')
-    options = ''.join(f'<label><input type="checkbox" value="{escape(key, quote=True)}">{escape(label)}</label> '
-                      for key, label in sorted(choices))
-    return '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
-<title>PixScroll 本地分类报告</title><style>body{font:16px system-ui;max-width:65rem;margin:2rem auto;padding:1rem}li{margin-block:1rem}label{display:inline-block}</style>
-<h1>PixScroll 本地分类报告</h1><p>包含私人文件名及人物关联，请勿分享。多个标签同时满足才显示。</p>
-<input id="query" placeholder="搜索文件名"> <output id="count"></output><p>''' + options + '</p><ul>' + ''.join(cards) + '''</ul>
-<script>
-const cards = [...document.querySelectorAll('li')];
-function filter() {
- const q = document.getElementById('query').value.trim().toLowerCase();
- const tags = [...document.querySelectorAll('input:checked')].map(x => x.value);
- let count = 0;
- for (const card of cards) {
-  const own = JSON.parse(card.dataset.tags);
-  card.hidden = !card.querySelector('strong').textContent.toLowerCase().includes(q) || !tags.every(t => own.includes(t));
-  if (!card.hidden) count++;
- }
- document.getElementById('count').textContent = count + ' 个视频';
-}
-document.addEventListener('input', filter); filter();
-</script></html>'''
+    # Insert JSON once as escaped HTML text, never into script or attributes.
+    data = json.dumps(report_data(report), ensure_ascii=False, separators=(',', ':'))
+    template = Path(__file__).with_name('desktop_video_report.html').read_text(encoding='utf-8')
+    return template.replace('<!--REPORT_DATA-->', escape(data, quote=False))
 
 
 def main():

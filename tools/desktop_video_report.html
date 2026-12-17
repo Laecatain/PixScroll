@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PixScroll 本地分类报告</title>
+<style>
+body{font:16px/1.6 system-ui;max-width:65rem;margin:auto;padding:1rem;color:#203242;overflow-wrap:anywhere}
+h1{font-size:1.5rem;margin-bottom:0}p{margin:.5rem 0}small{color:#526579}
+button,input,select{font:inherit;max-width:100%;box-sizing:border-box}
+button,select,input[type=search]{border:1px solid #a6b8c3;border-radius:.4rem;padding:.25rem .6rem;background:white}
+button:enabled{color:#075b66;cursor:pointer}input{accent-color:#075b66}
+section{margin:1rem 0;background:#f1f6f7;border-radius:.6rem;padding:1rem}
+.bar{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+#navigation{position:sticky;top:0;background:white;padding:.5rem 0;border-bottom:1px solid #a6b8c3}
+input[type=number]{width:4rem}ol{scroll-margin-top:6rem}
+#choices{max-height:12rem;overflow:auto;margin-top:.5rem}
+label{display:inline-block;padding:.2rem .8rem .2rem 0}
+ol{padding-left:3rem}li{padding:.6rem 0;border-bottom:1px solid #dce5eb}
+li::marker{color:#526579}li strong,li small{display:block;unicode-bidi:plaintext}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>PixScroll 本地分类报告</h1>
+<small>含私人文件名及人物关联，请勿分享。</small>
+<noscript>请启用 JavaScript 以在本地浏览报告。</noscript>
+<p id="summary"></p>
+<p id="warning" hidden>报告缺少手机导入所需字段或未通过结构检查，仅供桌面浏览。</p>
+<p>候选仅表示具备匹配信息。此页未核对手机媒体库，也未写入手机。实际导入需在手机上预检并确认。</p>
+<section>
+<div class="bar">
+<input type="search" id="query" placeholder="搜索文件名" aria-label="搜索文件名">
+<select id="kind" aria-label="浏览范围">
+<option value="">全部记录</option>
+<option value="candidate">待手机核验</option>
+<option value="desktop">仅桌面浏览</option>
+<option value="duplicate">重复媒体键</option>
+<option value="skipped">无有效画面</option>
+</select>
+<button id="reset">清除筛选</button>
+</div>
+<p>多个标签和人物组须同时满足。开放候选在手机上需先接受。无有效画面的记录不参与标签筛选。</p>
+<div class="bar">
+<input type="search" id="lookup" placeholder="查找标签或人物组" aria-label="查找标签或人物组">
+<output id="selected"></output>
+<div class="bar" id="labelPages"></div>
+</div>
+<div id="choices"></div>
+</section>
+<div class="bar" id="navigation">
+<output id="count"></output>
+<div class="bar" id="pages"></div>
+</div>
+<ol id="results"></ol>
+<div id="data" hidden><!--REPORT_DATA--></div>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const {rows, labels, validReport} = JSON.parse(el('data').textContent);
+el('data').remove();
+const reasons = {
+  candidate: '待手机核验', desktop: '仅桌面浏览',
+  duplicate: '重复媒体键，手机不导入', skipped: '无有效画面，手机跳过整条记录'
+};
+const totals = kind => rows.filter(row => row[2] === kind).length;
+el('summary').textContent = '桌面共 ' + rows.length + ' 条 · 待核验候选 ' + totals('candidate') +
+  ' · 仅桌面浏览 ' + totals('desktop') + ' · 重复媒体键 ' + totals('duplicate') +
+  ' · 无有效画面 ' + totals('skipped');
+el('warning').hidden = validReport;
+const selected = new Set();
+const pageSize = 100;
+const visible = text => text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,
+  ch => '\\u{' + ch.codePointAt(0).toString(16) + '}');
+
+function pager(id, render) {
+  const bar = el(id);
+  const prev = document.createElement('button');
+  const next = document.createElement('button');
+  const jump = document.createElement('input');
+  jump.type = 'number';
+  jump.min = 1;
+  jump.setAttribute('aria-label', id === 'pages' ? '结果页码' : '标签页码');
+  const info = document.createElement('output');
+  prev.textContent = '上一页';
+  next.textContent = '下一页';
+  bar.append(prev, jump, info, next);
+  let items = [], page = 0;
+  function show(index) {
+    const pages = Math.ceil(items.length / pageSize);
+    page = Math.max(0, Math.min(index, pages - 1));
+    prev.disabled = page === 0;
+    next.disabled = page + 1 >= pages;
+    bar.hidden = pages <= 1;
+    jump.max = pages;
+    jump.value = page + 1;
+    info.textContent = '/ ' + pages + ' 页';
+    const start = page * pageSize;
+    render(items.slice(start, start + pageSize), start);
+  }
+  prev.onclick = () => show(page - 1);
+  next.onclick = () => show(page + 1);
+  jump.onchange = () => show(jump.validity.valid && jump.value ? jump.valueAsNumber - 1 : page);
+  return matches => { items = matches; show(0); };
+}
+
+const showResults = pager('pages', (items, start) => {
+  const list = el('results');
+  const scrolled = list.getBoundingClientRect().top < 0;
+  list.start = start + 1;
+  list.replaceChildren();
+  for (const [name, status, kind, ids] of items) {
+    const card = document.createElement('li');
+    const title = document.createElement('strong');
+    const note = document.createElement('small');
+    title.textContent = visible(name) || '（无文件名）';
+    note.textContent = [reasons[kind], status].filter(Boolean).join(' · ');
+    card.append(title, ids.map(i => visible(labels[i])).join(' · '), note);
+    list.append(card);
+  }
+  if (scrolled) list.scrollIntoView();
+});
+
+function filter() {
+  const query = el('query').value.trim().toLowerCase();
+  const kind = el('kind').value;
+  const tags = [...selected];
+  const matches = rows.filter(([name, , type, ids]) =>
+    (!kind || type === kind) && (!query || name.toLowerCase().includes(query)) &&
+    tags.length <= ids.length && tags.every(id => ids.includes(id)));
+  el('selected').textContent = '已选 ' + tags.length + ' 项';
+  el('count').textContent = matches.length ? '符合条件 ' + matches.length + ' 条' :
+    (rows.length ? '没有符合条件的记录' : '报告中没有记录');
+  showResults(matches);
+}
+
+const showLabels = pager('labelPages', items => {
+  const choices = el('choices');
+  choices.replaceChildren();
+  choices.scrollTop = 0;
+  for (const id of items) {
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = selected.has(id);
+    box.onchange = () => {
+      if (box.checked) selected.add(id);
+      else selected.delete(id);
+      filter();
+    };
+    label.append(box, visible(labels[id]));
+    choices.append(label);
+  }
+  if (!items.length) choices.textContent = '没有可选标签或人物组';
+});
+const order = labels.map((_, id) => id).sort((a, b) => labels[a].localeCompare(labels[b]));
+function lookup() {
+  const q = el('lookup').value.trim().toLowerCase();
+  showLabels(q ? order.filter(id => labels[id].toLowerCase().includes(q)) : order);
+}
+el('query').oninput = filter;
+el('kind').onchange = filter;
+el('lookup').oninput = lookup;
+el('reset').onclick = () => {
+  el('query').value = el('kind').value = el('lookup').value = '';
+  selected.clear();
+  lookup();
+  filter();
+};
+lookup();
+filter();
+</script>
+</body>
+</html>

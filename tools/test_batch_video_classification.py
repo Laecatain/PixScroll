@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from tools import batch_video_classification as batch
+from tools.desktop_video_library import report_html
 from tools.preview_video_classification_import import preview
 
 
@@ -54,6 +55,18 @@ class BatchTest(TestCase):
             self.assertEqual(2, len(list(batch.packages(header, rows[:2]))))
         with patch.object(batch, 'MAX_JSON_OBJECTS', 1), self.assertRaises(ValueError):
             list(batch.packages(header, rows))
+
+    def test_single_verified_rules_package_over_2000_rows_opens_as_html(self):
+        self.rows = [dict(uri=str(i), name=f'clip-{i}.mp4', path=f'/Movies/clip-{i}.mp4',
+                          size=42, dateModified=1) for i in range(2001)]
+        self.save()
+        self.assertEqual(0, self.run_cli('rules'))
+        self.assertEqual(0, self.run_cli('verify'))
+        parts = json.loads(self.index.read_bytes())['parts']
+        self.assertEqual([2001], [part['rows'] for part in parts])
+        html = report_html(json.loads((self.out / parts[0]['file']).read_bytes()))
+        self.assertIn('clip-2000.mp4', html)
+        self.assertEqual(2001, html.count('"candidate",['))
 
     def test_rules_integrity_and_no_overwrite(self):
         self.save()

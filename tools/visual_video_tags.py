@@ -63,7 +63,7 @@ def bounded_frame(cv, frame):
 CORE_TAGS = {key: TAGS[key] for key in ('ANIMATED_FRAME', 'GAME_HUD', 'ILLUSTRATION')}
 
 
-def open_name(value):
+def normalize_open_label(value):
     # Follow Android normalizeOpenLabel before counting a vote or reusing it.
     # Reject lone surrogates before measuring UTF-16 lengths.
     if (not isinstance(value, str) or len(value) > 256
@@ -77,7 +77,13 @@ def open_name(value):
     if (not value or category(value[0])[0] not in 'LN' or len(value.encode('utf-16-le')) > 2 * 32
             or len(value.split()) > 4 or not any(category(ch).startswith('L') for ch in value)):
         return None
-    if value.casefold() in {v.casefold() for v in CORE_TAGS.values()}:
+    return value
+
+
+def open_name(value):
+    # Only model output excludes core visual names. Imported candidates have their own namespace.
+    value = normalize_open_label(value)
+    if value is None or value.casefold() in {v.casefold() for v in CORE_TAGS.values()}:
         return None
     return value
 
