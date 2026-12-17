@@ -32,7 +32,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
     suspend fun load() = withContext(Dispatchers.IO) { mutex.withLock { loadLocked() } }
 
     /**
-     * Encrypt a frozen snapshot of the canonical v1 JSON store. The caller owns [output];
+     * Encrypt a frozen snapshot of the canonical JSON store. The caller owns [output];
      * it is not closed. Validation happens before writing, but a write failure or
      * cancellation can leave a partial stream, so callers must stage before publishing it.
      */
@@ -77,6 +77,8 @@ class ClassificationRepository internal constructor(private val storage: Classif
                 base = snapshot.first,
                 merged = plan.state,
                 revision = snapshot.second,
+                archiveSchemaVersion = plan.archiveSchemaVersion,
+                addedLabelCount = plan.addedLabelCount,
                 videoCount = plan.videoCount,
                 correctionCount = plan.correctionCount,
                 personCorrectionCount = plan.personCorrectionCount,
@@ -410,10 +412,16 @@ class ClassificationRepository internal constructor(private val storage: Classif
             mutex.withLock {
                 loadLocked()
                 val current = state.value
+                val row = current.corrections[identity]
+                val added = row?.added.orEmpty()
+                // The exclusion-only action cannot revoke an explicit manual choice.
+                if (label in added) return@withLock
+                val previous = row?.excluded.orEmpty()
+                if (excluded == (label in previous)) return@withLock
                 val corrections = current.corrections.toMutableMap()
-                val previous = corrections[identity].orEmpty()
                 val updated = if (excluded) previous + label else previous - label
-                if (updated.isEmpty()) corrections.remove(identity) else corrections[identity] = immutableSet(updated)
+                if (updated.isEmpty() && added.isEmpty()) corrections.remove(identity)
+                else corrections[identity] = FixedLabelCorrection(updated, added)
                 updateLocked(current.updated(corrections = corrections))
             }
         }
@@ -428,7 +436,8 @@ class ClassificationRepository internal constructor(private val storage: Classif
 
     private fun updateLocked(next: ClassificationState) {
         val previous = state.value
-        if (previous.classifications == next.classifications && previous.corrections == next.corrections &&
+        if (previous.schemaVersion == next.schemaVersion &&
+            previous.classifications == next.classifications && previous.corrections == next.corrections &&
             previous.personCorrections == next.personCorrections && previous.openLabelDecisions == next.openLabelDecisions
         ) return
         storage.save(next)

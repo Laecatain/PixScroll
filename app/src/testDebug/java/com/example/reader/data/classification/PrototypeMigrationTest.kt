@@ -14,7 +14,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/** Real v1 files and filesystem publication, injected candidate IO. No Android SQLite stubs. */
+/** Real snapshot files and filesystem publication, injected candidate IO. No Android SQLite stubs. */
 class PrototypeMigrationTest {
     @get:Rule val temporary = TemporaryFolder()
     private val source get() = File(temporary.root, "copy.json").canonicalFile
@@ -28,7 +28,7 @@ class PrototypeMigrationTest {
     private val row = VideoClassification(identity, labels, setOf(group), linkedSetOf(OpenTag("Zed", 256), OpenTag("山", 1)))
     private val decisions = linkedSetOf(OpenLabelDecision("Zed", null), OpenLabelDecision("山", "峰"), OpenLabelDecision("A", "峰"))
     private val state = ClassificationState(
-        mapOf(identity.mediaKey to row), mapOf(orphan to labels),
+        mapOf(identity.mediaKey to row), mapOf(orphan to FixedLabelCorrection(labels)),
         linkedMapOf(identity to emptySet(), orphan to linkedSetOf(local, group)), mapOf(orphan to decisions),
     )
     private lateinit var saved: ClassificationState
@@ -93,6 +93,38 @@ class PrototypeMigrationTest {
         }
     }
 
+    @Test fun validV2NeverReachesCandidateEvenAfterLastAdditionRemoved() {
+        val mixed = FixedLabelCorrection(labels, setOf(ClassificationLabel.GAMEPLAY))
+        val v2 = state.updated(corrections = mapOf(orphan to mixed))
+        for (unsupported in listOf(v2, v2.updated(corrections = state.corrections))) {
+            ClassificationStorage(source).save(unsupported)
+            val before = source.readBytes()
+            val decoded = ClassificationJson(before.inputStream()).readSnapshot()
+            assertEquals(2, decoded.schemaVersion)
+            assertTrue(unsupported.matches(decoded))
+            assertThrows(ClassificationFormatException::class.java) { fake().migrate(source, target) }
+            assertFalse(::saved.isInitialized)
+            assertArrayEquals(before, source.readBytes())
+            assertEquals(listOf(source), temporary.root.canonicalFile.listFiles()!!.toList())
+        }
+    }
+
+    @Test fun refusesV2ReadBackBeforePublishingCandidate() {
+        ClassificationStorage(source).save(state)
+        val before = source.readBytes()
+        val mixed = FixedLabelCorrection(labels, setOf(ClassificationLabel.GAMEPLAY))
+        for (unsupported in listOf(
+            state.updated(schemaVersion = 2),
+            state.updated(corrections = mapOf(orphan to mixed), schemaVersion = 1),
+        )) {
+            assertThrows(ClassificationFormatException::class.java) {
+                fake { unsupported }.migrate(source, target)
+            }
+            assertArrayEquals(before, source.readBytes())
+            assertEquals(listOf(source), temporary.root.canonicalFile.listFiles()!!.toList())
+        }
+    }
+
     @Test fun refusesExistingNamesAliasesAndSidecars() {
         ClassificationStorage(source).save(state)
         val bytes = source.readBytes()
@@ -128,7 +160,7 @@ class PrototypeMigrationTest {
         ClassificationStorage(source).save(state)
         val changes = listOf<(ClassificationState) -> ClassificationState>(
             { it.updated(classifications = mapOf(identity.mediaKey to row.copy(openTags = row.openTags.reversed().toSet()))) },
-            { it.updated(corrections = mapOf(orphan to labels.reversed().toSet())) },
+            { it.updated(corrections = mapOf(orphan to FixedLabelCorrection(labels.reversed().toSet()))) },
             { it.updated(personCorrections = it.personCorrections - identity) },
             { it.updated(personCorrections = it.personCorrections.toList().reversed().toMap()) },
             { it.updated(openLabelDecisions = emptyMap()) },
@@ -156,7 +188,8 @@ class PrototypeMigrationTest {
         val original = source.readBytes()
         fake().migrate(source, target)
         val candidate = target.readBytes()
-        val edited = saved.updated(corrections = saved.corrections + (identity to labels.reversed().toSet()))
+        val reversed = FixedLabelCorrection(labels.reversed().toSet())
+        val edited = saved.updated(corrections = saved.corrections + (identity to reversed))
         exportPrototypeRollback(target, rollback) { copy ->
             assertArrayEquals(candidate, copy.readBytes())
             copy.writeText("simulated driver header change")
@@ -176,6 +209,9 @@ class PrototypeMigrationTest {
         }
         assertThrows(ClassificationFormatException::class.java) {
             exportPrototypeRollback(target, rollback) { state.updated(classifications = mapOf("wrong" to row)) }
+        }
+        assertThrows(ClassificationFormatException::class.java) {
+            exportPrototypeRollback(target, rollback) { state.updated(schemaVersion = 2) }
         }
         val error = assertThrows(ClassificationCapacityException::class.java) {
             exportPrototypeRollback(target, rollback) {

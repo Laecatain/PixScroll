@@ -22,6 +22,7 @@ internal class PrototypeBackup(
     fun export(state: ClassificationState, archive: File, password: CharArray) =
         ClassificationBackupFormat.withPasswordBlocking(password) { cipher ->
             checkArchive(archive, creating = true)
+            state.requirePrototypeV1()
             withPrototypeScratch(archive) { staged ->
                 writeArchive(staged, state, cipher)
                 Files.createLink(archive.toPath(), staged.toPath())
@@ -48,7 +49,7 @@ internal class PrototypeBackup(
                 Files.newInputStream(archive.toPath(), NOFOLLOW_LINKS).use { input ->
                     cipher.withDecrypted(input) { plain ->
                         // Validate the complete snapshot before staging any bytes.
-                        ClassificationJson(plain).readSnapshot()
+                        ClassificationJson(plain).readSnapshot().requirePrototypeV1()
                         plain.reset()
                         Files.newOutputStream(snapshot.toPath(), CREATE_NEW).use { plain.copyTo(it) }
                     }

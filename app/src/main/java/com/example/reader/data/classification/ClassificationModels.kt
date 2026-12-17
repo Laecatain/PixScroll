@@ -54,13 +54,14 @@ data class VideoClassification internal constructor(
 
 class ClassificationState internal constructor(
     classifications: Map<String, VideoClassification> = emptyMap(),
-    corrections: Map<VideoIdentity, Set<ClassificationLabel>> = emptyMap(),
+    corrections: Map<VideoIdentity, FixedLabelCorrection> = emptyMap(),
     personCorrections: Map<VideoIdentity, Set<PersonGroup>> = emptyMap(),
     openLabelDecisions: Map<VideoIdentity, Set<OpenLabelDecision>> = emptyMap(),
+    internal val schemaVersion: Int = minimumSchema(corrections),
 ) {
     /** Indexed by current URI. Use [classificationFor] for fingerprint-checked display. */
     val classifications: Map<String, VideoClassification> = Collections.unmodifiableMap(LinkedHashMap(classifications))
-    internal val corrections: Map<VideoIdentity, Set<ClassificationLabel>> =
+    internal val corrections: Map<VideoIdentity, FixedLabelCorrection> =
         Collections.unmodifiableMap(LinkedHashMap(corrections))
     internal val personCorrections = Collections.unmodifiableMap(LinkedHashMap(personCorrections))
     internal val openLabelDecisions = Collections.unmodifiableMap(LinkedHashMap(openLabelDecisions))
@@ -94,26 +95,33 @@ class ClassificationState internal constructor(
         item.videoIdentity()?.let(::classificationFor)
 
     fun excludedLabelsFor(item: MediaItem): Set<ClassificationLabel> =
-        item.videoIdentity()?.let { corrections[it] }.orEmpty()
+        item.videoIdentity()?.let { corrections[it]?.excluded }.orEmpty()
+
+    internal fun addedLabelsFor(item: MediaItem): Set<ClassificationLabel> =
+        item.videoIdentity()?.let { corrections[it]?.added }.orEmpty()
 
     fun isExcluded(item: MediaItem): Boolean = excludedLabelsFor(item).isNotEmpty()
 
     internal fun classificationFor(identity: VideoIdentity): VideoClassification? {
         val result = classifications[identity.mediaKey]?.takeIf { it.identity == identity } ?: return null
-        val excluded = corrections[identity].orEmpty()
+        val correction = corrections[identity]
         val groups = personCorrections[identity]
-        return if (excluded.isEmpty() && groups == null) result else result.copy(
-            labels = if (excluded.isEmpty()) result.labels else immutableSet(result.labels - excluded),
+        return if (correction == null && groups == null) result else result.copy(
+            labels = correction?.effective(result.labels) ?: result.labels,
             personGroups = groups ?: result.personGroups,
         )
     }
 
     internal fun updated(
         classifications: Map<String, VideoClassification> = this.classifications,
-        corrections: Map<VideoIdentity, Set<ClassificationLabel>> = this.corrections,
+        corrections: Map<VideoIdentity, FixedLabelCorrection> = this.corrections,
         personCorrections: Map<VideoIdentity, Set<PersonGroup>> = this.personCorrections,
         openLabelDecisions: Map<VideoIdentity, Set<OpenLabelDecision>> = this.openLabelDecisions,
-    ) = ClassificationState(classifications, corrections, personCorrections, openLabelDecisions)
+        schemaVersion: Int = if (this.schemaVersion == 2 || corrections === this.corrections) {
+            this.schemaVersion
+        } else minimumSchema(corrections),
+    ) = ClassificationState(classifications, corrections, personCorrections, openLabelDecisions,
+        maxOf(this.schemaVersion, schemaVersion))
 }
 
 class ClassificationImportPreview internal constructor(

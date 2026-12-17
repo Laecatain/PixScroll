@@ -2,6 +2,7 @@ package com.example.reader.ui.classification
 
 import com.example.reader.data.classification.ClassificationLabel
 import com.example.reader.data.classification.ClassificationState
+import com.example.reader.data.classification.FixedLabelCorrection
 import com.example.reader.data.classification.OpenLabelDecision
 import com.example.reader.data.classification.PersonGroup
 import com.example.reader.data.classification.VideoClassification
@@ -19,7 +20,7 @@ class ClassificationFiltersTest {
         val hd = ClassificationLabel.HD
         val saved = ClassificationState(
             classifications = ids.associate { it.mediaKey to VideoClassification(it, setOf(hd), setOf(group)) },
-            corrections = mapOf(ids[0] to setOf(hd)),
+            corrections = mapOf(ids[0] to FixedLabelCorrection(setOf(hd))),
             personCorrections = mapOf(ids[1] to emptySet()),
             openLabelDecisions = mapOf(
                 ids[0] to setOf(OpenLabelDecision("Sky", "Blue"), OpenLabelDecision("Peak", "Hill")),

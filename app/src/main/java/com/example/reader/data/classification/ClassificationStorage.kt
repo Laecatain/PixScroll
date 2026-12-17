@@ -36,7 +36,7 @@ internal class ClassificationStorage(private val file: File) {
     }
 }
 
-/** Run the real v1 writer, including UTF-8 encoding and escaping, without copying or persisting its bytes. */
+/** Run the real writer, including UTF-8 encoding and escaping, without copying or persisting its bytes. */
 internal fun checkClassificationCapacity(state: ClassificationState) {
     writeClassificationState(object : OutputStream() {
         override fun write(value: Int) = Unit
@@ -56,8 +56,9 @@ internal fun writeClassificationState(output: OutputStream, state: Classificatio
         state.personCorrections.values.sumOf { 1L + it.size } +
         state.openLabelDecisions.values.sumOf { 1L + it.size }
     if (objectCount > MAX_JSON_OBJECTS) throw ClassificationCapacityException(ClassificationLimit.OBJECTS)
+    requireJson(state.schemaVersion == 1 || state.schemaVersion == 2)
     val writer = jsonWriter(output) { throw ClassificationCapacityException(ClassificationLimit.BYTES) }
-    writer.write("{\"schemaVersion\":1,\"classifications\":")
+    writer.write("{\"schemaVersion\":${state.schemaVersion},\"classifications\":")
     writer.jsonArray(state.classifications.values) { classification ->
         write('{'.code)
         jsonIdentity(classification.identity)
@@ -75,9 +76,15 @@ internal fun writeClassificationState(output: OutputStream, state: Classificatio
         write('}'.code)
     }
     writer.write(",\"corrections\":")
-    writer.jsonArray(state.corrections.entries) { (identity, excluded) ->
+    writer.jsonArray(state.corrections.entries) { (identity, row) ->
+        row.validate()
+        requireJson(state.schemaVersion == 2 || row.added.isEmpty())
         write('{'.code); jsonIdentity(identity)
-        write(",\"labels\":"); jsonArray(excluded) { jsonString(it.id) }; write('}'.code)
+        write(",\"labels\":"); jsonArray(row.excluded) { jsonString(it.id) }
+        if (state.schemaVersion == 2) {
+            write(",\"addedLabels\":"); jsonArray(row.added) { jsonString(it.id) }
+        }
+        write('}'.code)
     }
     if (state.personCorrections.isNotEmpty()) {
         writer.write(",\"personCorrections\":")
@@ -114,7 +121,8 @@ private fun readState(input: InputStream): ClassificationState {
     var hasImports = false
     var hasCorrections = false
     val classifications = linkedMapOf<String, VideoClassification>()
-    val corrections = linkedMapOf<VideoIdentity, Set<ClassificationLabel>>()
+    val corrections = linkedMapOf<VideoIdentity, FixedLabelCorrection>()
+    val fixedReader = FixedCorrectionReader()
     val personCorrections = linkedMapOf<VideoIdentity, Set<PersonGroup>>()
     val openLabelDecisions = linkedMapOf<VideoIdentity, Set<OpenLabelDecision>>()
     json.obj { field ->
@@ -123,15 +131,15 @@ private fun readState(input: InputStream): ClassificationState {
             "classifications" -> {
                 hasImports = true
                 json.array(MAX_ROWS) {
-                    val entry = json.savedEntry(allowGroups = true)
+                    val entry = json.savedEntry()
                     requireJson(classifications.put(entry.identity.mediaKey, entry) == null)
                 }
             }
             "corrections" -> {
                 hasCorrections = true
                 json.array(MAX_ROWS) {
-                    val entry = json.savedEntry(allowGroups = false)
-                    requireJson(entry.labels.isNotEmpty() && corrections.put(entry.identity, entry.labels) == null)
+                    val (identity, row) = fixedReader.read(json)
+                    requireJson(corrections.put(identity, row) == null)
                 }
             }
             "personCorrections" -> json.array(MAX_ROWS) {
@@ -163,13 +171,13 @@ private fun readState(input: InputStream): ClassificationState {
         }
     }
     json.finish()
-    if (version != 1L) invalidClassification("Unsupported saved classification schema version")
-    // Every v1 writer emits both arrays, even when empty. Only a missing file starts a new store.
+    val format = fixedReader.finish(version)
+    // Every writer emits both arrays, even when empty. Only a missing file starts a new store.
     if (!hasImports || !hasCorrections) invalidClassification("Incomplete saved classification data")
-    return ClassificationState(classifications, corrections, personCorrections, openLabelDecisions)
+    return ClassificationState(classifications, corrections, personCorrections, openLabelDecisions, format)
 }
 
-private fun ClassificationJson.savedEntry(allowGroups: Boolean): VideoClassification {
+private fun ClassificationJson.savedEntry(): VideoClassification {
     val identity = IdentityFields()
     var labels: Set<ClassificationLabel>? = null
     var groups = emptySet<PersonGroup>()
@@ -180,8 +188,8 @@ private fun ClassificationJson.savedEntry(allowGroups: Boolean): VideoClassifica
             field == "labels" -> labels = uniqueArray(ClassificationLabel.entries.size) {
                 ClassificationLabel.fromId(string(64))
             }
-            field == "personGroups" && allowGroups -> groups = savedGroups(allowLocal = false)
-            field == "openTags" && allowGroups -> tags = readOpenTags()
+            field == "personGroups" -> groups = savedGroups(allowLocal = false)
+            field == "openTags" -> tags = readOpenTags()
             else -> skip()
         }
     }

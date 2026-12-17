@@ -355,7 +355,7 @@ fun VideoClassificationScreen(
     }
     if (reset) {
         AlertDialog(onDismissRequest = { reset = false }, title = { Text("清除视频标签数据？") },
-            text = { Text("清除本机保存的标签、人物组和纠正记录，不会删除视频或已导出的文件。") },
+            text = { Text("将清除本机所有分类、手动补标、标签排除、人物组及纠正记录、开放标签决定。此操作无法撤销。视频和已导出的文件会保留。") },
             confirmButton = { TextButton(onClick = {
                 reset = false
                 runOperation {
@@ -434,6 +434,7 @@ fun VideoClassificationScreen(
             )
         } else {
             val excluded = saved.excludedLabelsFor(item)
+            val added = saved.addedLabelsFor(item)
             val available = saved.classificationFor(item)?.labels.orEmpty() + excluded
             AlertDialog(onDismissRequest = { editing = null }, title = { Text("纠正标签") },
                 text = { LazyColumn(Modifier.heightIn(max = 340.dp)) {
@@ -443,7 +444,9 @@ fun VideoClassificationScreen(
                         }
                     }
                     items(available.sortedBy { it.displayName }) { label ->
-                        TextButton(enabled = !busy, onClick = {
+                        if (label in added) {
+                            Text("手动补充 · ${label.displayName}", modifier = Modifier.padding(12.dp))
+                        } else TextButton(enabled = !busy, onClick = {
                             runOperation { repository.setLabelExcluded(item, label, label !in excluded) }
                         }) { Text("${if (label in excluded) "恢复" else "排除"} ${label.displayName}") }
                     }
@@ -517,6 +520,10 @@ fun VideoClassificationScreen(
     restorePreview?.let { candidate ->
         ClassificationRestorePreviewDialog(
             preview = candidate,
+            onBackupFirst = {
+                restorePreview = null
+                saveBackup.launch(newClassificationBackupName())
+            },
             onDismiss = { restorePreview = null },
             onConfirm = {
                 restorePreview = null

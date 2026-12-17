@@ -3,9 +3,12 @@ package com.example.reader.data.classification
 // Set/Map.equals ignores order. Both map traversal and nested iteration must survive a
 // lossless copy (backup or storage migration), so compare every ordered collection.
 internal fun ClassificationState.matches(other: ClassificationState): Boolean =
-    classifications.keys.toList() == other.classifications.keys.toList() &&
+    schemaVersion == other.schemaVersion &&
+        classifications.keys.toList() == other.classifications.keys.toList() &&
         classifications.all { (key, row) -> row.matches(other.classifications.getValue(key)) } &&
-        corrections.matches(other.corrections) && personCorrections.matches(other.personCorrections) &&
+        corrections.keys.toList() == other.corrections.keys.toList() &&
+        corrections.all { (key, row) -> row.matches(other.corrections.getValue(key)) } &&
+        personCorrections.matches(other.personCorrections) &&
         openLabelDecisions.matches(other.openLabelDecisions)
 
 internal fun VideoClassification.matches(other: VideoClassification): Boolean =
@@ -36,38 +39,49 @@ private class SnapshotTable<K, V : Any>(expected: Map<K, V>?, private val same: 
     fun finish() = requireJson(remaining?.hasNext() != true)
 }
 
-/** Strictly decode v1, or return [expected] after verifying every table and nested collection. */
+/** Strictly decode v1/v2, or return [expected] after checking its version and all ordered rows. */
 internal fun ClassificationJson.readSnapshot(expected: ClassificationState? = null): ClassificationState {
     val imported = SnapshotTable(expected?.classifications, VideoClassification::matches)
-    val excluded = SnapshotTable(expected?.corrections) { a, b -> a.matchesOrdered(b) }
+    val corrections = SnapshotTable(expected?.corrections, FixedLabelCorrection::matches)
     val overrides = SnapshotTable(expected?.personCorrections) { a, b -> a.matchesOrdered(b) }
     val decisions = SnapshotTable(expected?.openLabelDecisions) { a, b -> a.matchesOrdered(b) }
-    readSnapshotRows(imported::add, excluded::add, overrides::add, decisions::add)
+    val version = readSnapshotRows(imported::add, corrections::add, overrides::add, decisions::add)
+    requireJson(expected == null || version == expected.schemaVersion)
     imported.finish()
-    excluded.finish()
+    corrections.finish()
     overrides.finish()
     decisions.finish()
-    return expected ?: ClassificationState(imported.rows, excluded.rows, overrides.rows, decisions.rows)
+    return expected ?: ClassificationState(
+        imported.rows, corrections.rows, overrides.rows, decisions.rows, schemaVersion = version,
+    )
 }
 
-/** Share all v1 field and envelope checks. Each consumer must reject duplicate row keys
+/** Share all v1/v2 field and envelope checks. Each consumer must reject duplicate row keys
  * and keep its result private until the entire input, including trailing bytes, is valid. */
 internal fun ClassificationJson.readSnapshotRows(
     imported: (String, VideoClassification) -> Unit,
-    excluded: (VideoIdentity, Set<ClassificationLabel>) -> Unit,
+    corrections: (VideoIdentity, FixedLabelCorrection) -> Unit,
     overrides: (VideoIdentity, Set<PersonGroup>) -> Unit,
     decisions: (VideoIdentity, Set<OpenLabelDecision>) -> Unit,
     checkActive: () -> Unit = {},
-) {
+): Int {
     var version: Long? = null
     var hasImports = false
     var hasCorrections = false
+    val fixed = FixedCorrectionReader()
     obj { table ->
         when (table) {
             "schemaVersion" -> version = long()
-            "classifications", "corrections", "personCorrections", "openLabelDecisions" -> {
+            "corrections" -> {
+                hasCorrections = true
+                array(MAX_ROWS) {
+                    checkActive()
+                    val (id, row) = fixed.read(this)
+                    corrections(id, row)
+                }
+            }
+            "classifications", "personCorrections", "openLabelDecisions" -> {
                 if (table == "classifications") hasImports = true
-                if (table == "corrections") hasCorrections = true
                 array(MAX_ROWS) {
                     checkActive()
                     val fields = IdentityFields()
@@ -78,7 +92,7 @@ internal fun ClassificationJson.readSnapshotRows(
                     obj { field ->
                         when {
                             fields.read(this, field) -> Unit
-                            field == "labels" && table in listOf("classifications", "corrections") ->
+                            field == "labels" && table == "classifications" ->
                                 labels = uniqueArray(ClassificationLabel.entries.size) { ClassificationLabel.fromId(string(64)) }
                             field == "personGroups" && table in listOf("classifications", "personCorrections") ->
                                 groups = this.groups(table == "personCorrections")
@@ -93,10 +107,6 @@ internal fun ClassificationJson.readSnapshotRows(
                             val row = VideoClassification(id, labels ?: unsupported(), groups.orEmpty(), tags)
                             imported(id.mediaKey, row)
                         }
-                        "corrections" -> {
-                            requireJson(!labels.isNullOrEmpty())
-                            excluded(id, labels.orEmpty())
-                        }
                         "personCorrections" -> overrides(id, groups ?: unsupported())
                         "openLabelDecisions" -> {
                             requireJson(choices.isNotEmpty())
@@ -109,10 +119,11 @@ internal fun ClassificationJson.readSnapshotRows(
         }
     }
     finish()
-    requireJson(version == 1L && hasImports && hasCorrections)
+    requireJson(hasImports && hasCorrections)
+    return fixed.finish(version)
 }
 
-private fun unsupported(): Nothing = invalidClassification("Unsupported or incomplete v1 snapshot")
+private fun unsupported(): Nothing = invalidClassification("Unsupported or incomplete classification snapshot")
 
 private fun ClassificationJson.groups(local: Boolean) = uniqueArray(64) {
     var scope: String? = null

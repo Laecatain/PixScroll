@@ -62,8 +62,8 @@ internal object ClassificationBackupFormat {
  */
 internal class ClassificationBackupCipher internal constructor(private val password: CharArray) {
     /**
-     * Encodes the canonical v1 snapshot, verifies it round-trips without loss, then writes
-     * the authenticated envelope. Capacity/format validation happens before the first
+     * Encodes the canonical v1/v2 snapshot, verifies it round-trips without loss, then writes
+     * the authenticated v1 envelope. Capacity/format validation happens before the first
      * output byte. Caller-owned output may be partial if writing itself fails or is cancelled.
      */
     fun encrypt(state: ClassificationState, output: OutputStream, checkActive: () -> Unit = {}) {
@@ -187,7 +187,7 @@ internal class ClassificationBackupCipher internal constructor(private val passw
     }
 }
 
-/** The bounded v1 writer feeds the same blocks to strict validation and encryption.
+/** The bounded snapshot writer feeds the same blocks to strict validation and encryption.
  * No growing array, full-size copy or plaintext file. Wipe even after a failed write. */
 private class SnapshotBuffer : OutputStream() {
     private val blockSize = 64 * 1024

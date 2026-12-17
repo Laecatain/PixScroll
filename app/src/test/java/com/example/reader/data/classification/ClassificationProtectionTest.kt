@@ -20,7 +20,7 @@ class ClassificationProtectionTest {
         setOf(group), setOf(OpenTag("Lake", 3)))
     private val original = ClassificationState(
         classifications = mapOf(id.mediaKey to old),
-        corrections = mapOf(id to setOf(ClassificationLabel.GAME_HUD)),
+        corrections = mapOf(id to FixedLabelCorrection(setOf(ClassificationLabel.GAME_HUD))),
         personCorrections = mapOf(id to emptySet()),
         openLabelDecisions = mapOf(id to setOf(OpenLabelDecision("Sky", "Cloud"))),
     )
@@ -220,12 +220,14 @@ class ClassificationProtectionTest {
         val base = original.updated(openLabelDecisions = mapOf(id to setOf(OpenLabelDecision("Lake", "ABC"))))
         val bytes = size(base)
         val emptyCost = size(base.updated(corrections = base.corrections +
-            (filler(10000, 1) to old.labels))) - bytes - 3
+            (filler(10000, 1) to FixedLabelCorrection(old.labels)))) - bytes - 3
         val budget = 32 * 1024 * 1024 - bytes
         val fullCost = emptyCost + 8000 * 3
         val count = (budget - emptyCost - 3) / fullCost
         val last = (budget - count * fullCost - emptyCost) / 3
-        val padding = (0..count).associate { n -> filler(10000 + n, if (n == count) last else 8000) to old.labels }
+        val padding = (0..count).associate { n ->
+            filler(10000 + n, if (n == count) last else 8000) to FixedLabelCorrection(old.labels)
+        }
         storage.save(base.updated(corrections = base.corrections + padding))
         val repo = ClassificationRepository(storage)
         val rows = listOf(row)
@@ -256,7 +258,7 @@ class ClassificationProtectionTest {
         }.limit)
         val longPath = id.stamp.copy(path = "/" + "山".repeat(8100) + "/a.mp4")
         val bytesLimit = ClassificationState(corrections = (1..1400).associate {
-            id.copy(mediaKey = "id:$it", stamp = longPath) to setOf(ClassificationLabel.HD)
+            id.copy(mediaKey = "id:$it", stamp = longPath) to FixedLabelCorrection(setOf(ClassificationLabel.HD))
         })
         assertEquals(ClassificationLimit.BYTES, assertThrows(ClassificationCapacityException::class.java) {
             checkClassificationCapacity(bytesLimit)

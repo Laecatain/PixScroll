@@ -15,6 +15,8 @@ class ClassificationRestorePreview internal constructor(
     internal val base: ClassificationState,
     internal val merged: ClassificationState,
     internal val revision: Long,
+    val archiveSchemaVersion: Int,
+    val addedLabelCount: Int,
     val videoCount: Int,
     val correctionCount: Int,
     val personCorrectionCount: Int,
@@ -22,10 +24,14 @@ class ClassificationRestorePreview internal constructor(
     val addedCount: Int,
     val conflictCount: Int,
     val unchangedCount: Int,
-)
+) {
+    val upgradesStorage: Boolean get() = base.schemaVersion < merged.schemaVersion
+}
 
 internal data class ClassificationRestorePlan(
     val state: ClassificationState,
+    val archiveSchemaVersion: Int,
+    val addedLabelCount: Int,
     val videoCount: Int,
     val correctionCount: Int,
     val personCorrectionCount: Int,
@@ -73,15 +79,21 @@ internal fun planClassificationRestore(
     checkActive: () -> Unit = {},
 ): ClassificationRestorePlan {
     val videos = RestoreTable(current.classifications, VideoClassification::matches)
-    val corrections = RestoreTable(current.corrections) { a, b -> a.matchesOrdered(b) }
+    val corrections = RestoreTable(current.corrections, FixedLabelCorrection::matches)
     val people = RestoreTable(current.personCorrections) { a, b -> a.matchesOrdered(b) }
     val decisions = RestoreTable(current.openLabelDecisions) { a, b -> a.matchesOrdered(b) }
-    backup.readSnapshotRows(videos::accept, corrections::accept, people::accept, decisions::accept, checkActive)
+    var addedLabelCount = 0
+    val version = backup.readSnapshotRows(videos::accept, { id, row ->
+        corrections.accept(id, row)
+        if (id !in current.corrections) addedLabelCount += row.added.size
+    }, people::accept, decisions::accept, checkActive)
     checkActive()
     val tables = listOf(videos, corrections, people, decisions)
     val added = tables.sumOf { it.added }
     val conflicts = tables.sumOf { it.conflicts }
     return ClassificationRestorePlan(
+        // Keep the local schema unless a missing row actually brings in manual labels.
+        // A v2 archive can contain only exclusions, or all its manual rows may conflict.
         state = if (added == 0) current else current.updated(
             classifications = videos.merged(),
             corrections = corrections.merged(),
@@ -89,6 +101,8 @@ internal fun planClassificationRestore(
             openLabelDecisions = decisions.merged(),
         ),
         videoCount = videos.count,
+        archiveSchemaVersion = version,
+        addedLabelCount = addedLabelCount,
         correctionCount = corrections.count,
         personCorrectionCount = people.count,
         decisionCount = decisions.count,

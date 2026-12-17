@@ -1,21 +1,27 @@
 # 分类逻辑备份与恢复（正式 JSON 与 Debug 原型）
 
-正式功能面向现有 Android JSON 分类存档，入口在[视频标签实验页面](../app/src/main/java/com/example/reader/ui/classification/VideoClassificationScreen.kt)的「导出备份」「恢复备份」。实现位于 [ClassificationRepository.kt](../app/src/main/java/com/example/reader/data/classification/ClassificationRepository.kt)、[ClassificationRestore.kt](../app/src/main/java/com/example/reader/data/classification/ClassificationRestore.kt)、[ClassificationBackupFormat.kt](../app/src/main/java/com/example/reader/data/classification/ClassificationBackupFormat.kt) 和 [界面组件](../app/src/main/java/com/example/reader/ui/classification/ClassificationBackupDialogs.kt)。实验功能不依赖 SQLite；Debug 的 SQLite 原型仍只用于离线隔离演练。两者共用 v1 归档格式，便于兼容验证，但恢复目标、提示和写入策略不同。
+正式功能面向现有 Android JSON 分类存档，入口在[视频标签实验页面](../app/src/main/java/com/example/reader/ui/classification/VideoClassificationScreen.kt)的「导出备份」「恢复备份」。实现位于 [ClassificationRepository.kt](../app/src/main/java/com/example/reader/data/classification/ClassificationRepository.kt)、[ClassificationRestore.kt](../app/src/main/java/com/example/reader/data/classification/ClassificationRestore.kt)、[ClassificationBackupFormat.kt](../app/src/main/java/com/example/reader/data/classification/ClassificationBackupFormat.kt) 和 [界面组件](../app/src/main/java/com/example/reader/ui/classification/ClassificationBackupDialogs.kt)。实验功能不依赖 SQLite；Debug 的 SQLite 原型仍只用于离线隔离演练。两者共用 v1 加密封套。正式仓库支持 v1 和 v2 内层快照，Debug SQLite 原型仅接受 v1。
 
 ## 正式功能：导出与恢复
 
-归档只含 v1 分类逻辑快照：四条映射及其完整媒体标识、标签、匿名人物组和纠错，不打包视频、缩略图、媒体文件、数据缓存或磁盘上的 JSON 文件本身，也不复制整个 App 私有目录。归档本身加密；恢复后的本机 JSON 存档**不加密**。标签、路径和标识仍属敏感信息，请妥善保管备份与密码。
+归档包含四条分类映射及其完整媒体标识、标签、匿名人物组和纠错，不打包视频、缩略图、媒体文件、数据缓存或磁盘上的 JSON 文件本身，也不复制整个 App 私有目录。归档本身加密；恢复后的本机 JSON 存档**不加密**。标签、路径和标识仍属敏感信息，请妥善保管备份与密码。
+
+### 升级与兼容
+
+恢复预检会显示快照版本和可补入的手动标签数。[固定标签纠错](fixed-label-corrections-plan.md)按完整视频身份保存，排除和补标共用一行。任何一侧的内容或顺序不同均保留本机整行。只有实际恢复了补标才升级已有 v1 存档，单纯读取、取消、冲突跳过、只恢复排除或写入失败都不会升级。
+
+**旧版无法读取 v2 存档和 v2 备份。** 预检出现升级提示时可选择「先导出当前备份」，之后须重新预检并确认。恢复旧备份不会自动降级。当前支持查看和筛选恢复后的补标，尚不支持编辑。桌面报告仍为 v1。
 
 ### 导出
 
 1. 点「导出备份」，在系统文件选择器中选择新的 `.pxbackup` 目标（建议保留自动生成的带时间戳文件名），**之后**才输入密码并再次输入确认。密码输入框使用临时页面状态和遮蔽显示，不提供显示密码，弹窗启用 `SecureOn`（禁止截屏/录制），不写入保存状态或日志；确认时生成独立 `CharArray`，正式仓库和界面在 `finally` 中清零。
-2. 仓库按现有 v1 严格编码器生成逻辑快照，在应用私有缓存创建临时归档并加密；成功后在后台重新打开目标为 `rw` 文件描述符，只有同一描述符报告 `statSize == 0` 才拷贝完整密文、冲刷并 `fsync`。不通过 `w`/`wt` 打开目标，不尝试删除、重命名或截断用户文件。
+2. 仓库按当前存档版本生成并严格回读逻辑快照，在应用私有缓存创建临时归档并加密；成功后在后台重新打开目标为 `rw` 文件描述符，只有同一描述符报告 `statSize == 0` 才拷贝完整密文、冲刷并 `fsync`。不通过 `w`/`wt` 打开目标，不尝试删除、重命名或截断用户文件。
 3. 无法提供 `rw`、无法确定大小或大小不为 0 时失败，不写入归档。Android SAF 不能跨提供方保证独占新建、原子替换或删除授权；系统文件选择器自身的同名替换交互由系统/提供方处理，不能由本应用撤回。失败可能留下空文件或不完整密文，本应用不会尝试清理目标；请选择新文件重新导出。导出失败或取消不改变本机分类记录。临时密文在 `finally` 中删除，进程被杀或删除失败时可能残留于应用私有缓存。
 
 ### 恢复预检与确认
 
 1. 点「恢复备份」并在系统文件选择器中选择归档，然后输入该归档的密码。恢复读取不写所选文件；校验、解密和严格解析均在后台。密码错误、格式不符、内容损坏、版本不支持、超限或短读/尾随数据均拒绝，界面只显示不含异常详情、路径和口令的通用提示。
-2. 只有整个密文认证通过才解析 v1 快照。解析成功后显示「恢复预检」：备份四张映射各自的行数（`videoCount`、`correctionCount`、`personCorrectionCount`、`decisionCount`），以及按四表行合计的「可补充」「已有且相同」「与本机不同」。预检和取消都不修改本机存档。
+2. 只有整个密文认证通过才解析 v1 或 v2 快照。解析成功后显示「恢复预检」：备份四张映射各自的行数（`videoCount`、`correctionCount`、`personCorrectionCount`、`decisionCount`），以及按四表行合计的「可补充」「已有且相同」「与本机不同」。预检和取消都不修改本机存档。
 3. 确认后仅**补充本机缺少的行**。分类行按原 media key 判断是否缺少，其余映射按完整 `VideoIdentity`；不重新绑定视频，不按文件名推断相等性。若本机已有同一行：存储值完全一致才计入「已有且相同」；内容或身份不同计入冲突并跳过，保持本机版本，不覆盖、不自动合并。孤立纠正、显式空人物组覆盖、拒绝/改名决定及嵌套集合顺序按快照保留；已有本机行不被替换。
 4. 容量异常使用现有 `ClassificationCapacityException` 提示；确认前若预览已失效、仓库不同或无新增行，`applyRestore` 返回 `false` 且不写入。通过现有同目录 `.new`、`fd.sync()` 与原子移动写入 JSON；失败保留原状态。运行中的备份操作显示没有取消按钮的进度窗口，并忽略关闭请求；界面仅在选文件、输入密码、预检阶段提供取消/关闭操作。离开页面或进程被终止仍可能取消协程。
 5. 成功后界面关闭过期的导入预览、筛选、人物组纠错、待导出的指纹数据等旧状态，并提示实际补充行数。恢复会按需重新计算派生列表，但不扫描或修改媒体。
@@ -24,9 +30,9 @@
 
 ## 共用 v1 加密封装
 
-48 字节大端头：ASCII `PXCLBAK1`（8）、版本 1（4）、迭代数 600000（4）、明文长度（4）、`SecureRandom` 盐（16）和 nonce（12）。整头作为 AAD。PBKDF2WithHmacSHA256 固定 600,000 轮、256 位，盐输入为 ASCII `PixScroll/classification/backup/v1` + 单字节零 + 随机盐。AES/GCM/NoPadding，头后密文等长、末尾 16 字节认证标签。无可调算法、轮数、压缩或降级。长度与格式在派生前检查；短读、尾随、错误密码、篡改、未知版本均拒绝。认证通过也要过严格 v1，导出时同样严格回读并有序对比；不兼容的未知字段不会因“先恢复再导出”而丢失。
+48 字节大端头：ASCII `PXCLBAK1`（8）、版本 1（4）、迭代数 600000（4）、明文长度（4）、`SecureRandom` 盐（16）和 nonce（12）。整头作为 AAD。PBKDF2WithHmacSHA256 固定 600,000 轮、256 位，盐输入为 ASCII `PixScroll/classification/backup/v1` + 单字节零 + 随机盐。AES/GCM/NoPadding，头后密文等长、末尾 16 字节认证标签。无可调算法、轮数、压缩或降级。长度与格式在派生前检查；短读、尾随、错误密码、篡改、未知版本均拒绝。认证后仍需严格校验快照版本和内容，导出时同样严格回读并有序对比；不兼容的未知字段不会因“先恢复再导出”而丢失。
 
-每次传独立 `CharArray`，12–256 个 UTF-16 单元，不全为空白，无 NUL 或孤立代理项；不裁剪、不归一化。应使用高熵独立口令，长度检查不保证强度。调用即移交并在成功或异常时清零，同时清除 `PBEKeySpec` 及显式派生字节。无法保证 JVM、提供方内部副本、解析字符串、输入法历史或磁盘块安全擦除；Compose 密码输入仍存在内存中的不可变字符串副本，只能尽力缩短生命周期。严格 v1 解析会拒绝未知字段、不完整快照或无法无损回写的值，不会静默丢弃后再导出。
+每次传独立 `CharArray`，12–256 个 UTF-16 单元，不全为空白，无 NUL 或孤立代理项；不裁剪、不归一化。应使用高熵独立口令，长度检查不保证强度。调用即移交并在成功或异常时清零，同时清除 `PBEKeySpec` 及显式派生字节。无法保证 JVM、提供方内部副本、解析字符串、输入法历史或磁盘块安全擦除；Compose 密码输入仍存在内存中的不可变字符串副本，只能尽力缩短生命周期。严格快照解析会拒绝未知字段、不完整快照或无法无损回写的值，不会静默丢弃后再导出。
 
 正式 JSON 明文限 1–33,554,432 字节（最多 32 MiB），归档总长 65–33,554,496 字节。仍受[原 v1 预算](android-classification-storage-plan.md)限制：每张映射最多 50,000 行，合计最多 500,000 个 JSON 对象，人物组每身份每类最多 64，开放候选 8、决定 128。超限直接失败，不拆包、不删纠错。全量加载、编码、回读和单包 GCM 可占用数倍堆；文件限额不是峰值内存保证，也不意味着可处理任意大候选库。
 

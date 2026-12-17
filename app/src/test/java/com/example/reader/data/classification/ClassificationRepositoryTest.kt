@@ -216,10 +216,10 @@ class ClassificationRepositoryTest {
         val ruleOnly = restarted.previewRows(report(row()).byteInputStream(), inventory)
         assertTrue(restarted.applyRows(ruleOnly, inventory))
         assertEquals(current.personGroups, restarted.state.value.classificationFor(rotated.identity()!!)!!.personGroups)
-        assertEquals(setOf(ClassificationLabel.ANIMATION), restarted.state.value.corrections[rotated.identity()!!])
+        assertEquals(setOf(ClassificationLabel.ANIMATION), restarted.state.value.corrections[rotated.identity()!!]?.excluded)
         restarted.clearClassifications()
         assertNull(restarted.state.value.classificationFor(rotated.identity()!!))
-        assertEquals(setOf(ClassificationLabel.ANIMATION), ClassificationStorage(file).load().corrections[rotated.identity()!!])
+        assertEquals(setOf(ClassificationLabel.ANIMATION), ClassificationStorage(file).load().corrections[rotated.identity()!!]?.excluded)
     }
 
     @Test fun `correction does not follow reused key or ambiguous remap`() {

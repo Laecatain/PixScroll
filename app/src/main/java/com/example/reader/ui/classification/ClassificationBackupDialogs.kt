@@ -134,6 +134,7 @@ internal fun ClassificationBackupPasswordDialog(
 @Composable
 internal fun ClassificationRestorePreviewDialog(
     preview: ClassificationRestorePreview,
+    onBackupFirst: () -> Unit,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
@@ -142,7 +143,17 @@ internal fun ClassificationRestorePreviewDialog(
         title = { Text("恢复预检") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("备份各表记录：视频分类 ${preview.videoCount} 行，标签排除纠正 ${preview.correctionCount} 行，人物组纠正 ${preview.personCorrectionCount} 行，开放标签决定 ${preview.decisionCount} 行。")
+                Text("备份存档 v${preview.archiveSchemaVersion} · 视频分类 ${preview.videoCount} 行，固定标签纠正 ${preview.correctionCount} 行，人物组纠正 ${preview.personCorrectionCount} 行，开放标签决定 ${preview.decisionCount} 行。")
+                if (preview.addedLabelCount > 0) {
+                    Text("将补入 ${preview.addedLabelCount} 个手动标签。本版可查看和筛选，暂不支持单独编辑。")
+                }
+                if (preview.upgradesStorage) {
+                    Text("恢复将把本机标签存档升级到 v2，旧版无法读取。建议先导出当前备份，再重新预检。", color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = onBackupFirst) { Text("先导出当前备份") }
+                }
+                if (preview.merged.schemaVersion == 2) {
+                    Text("恢复旧备份只会补充缺少的记录，不会将存档降回 v1。")
+                }
                 Spacer(Modifier.height(8.dp))
                 Text("四表合计：可补充 ${preview.addedCount} 行，已有且相同 ${preview.unchangedCount} 行，与本机不同 ${preview.conflictCount} 行。")
                 if (preview.conflictCount > 0) {
@@ -167,7 +178,9 @@ internal fun ClassificationRestorePreviewDialog(
         },
         confirmButton = {
             if (preview.addedCount > 0) {
-                TextButton(onClick = onConfirm) { Text("补充 ${preview.addedCount} 行") }
+                TextButton(onClick = onConfirm) {
+                    Text(if (preview.upgradesStorage) "升级并补充 ${preview.addedCount} 行" else "补充 ${preview.addedCount} 行")
+                }
             } else {
                 TextButton(onClick = onDismiss) { Text("关闭") }
             }

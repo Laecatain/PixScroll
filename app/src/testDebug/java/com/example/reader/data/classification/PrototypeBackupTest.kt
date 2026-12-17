@@ -20,7 +20,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/** Actual JVM JCA, v1 codec, migration and filesystem. Only candidate DB IO is simulated. */
+/** Actual JVM JCA, snapshot codec, migration and filesystem. Only candidate DB IO is simulated. */
 class PrototypeBackupTest {
     @get:Rule val temporary = TemporaryFolder()
     private fun file(name: String) = File(temporary.root, name).canonicalFile
@@ -35,7 +35,7 @@ class PrototypeBackupTest {
     private val row = VideoClassification(identity, labels, setOf(group), linkedSetOf(OpenTag("Zed", 256), OpenTag("山", 1)))
     private val decisions = linkedSetOf(OpenLabelDecision("Zed", null), OpenLabelDecision("山", "峰"), OpenLabelDecision("A", "峰"))
     private val state = ClassificationState(
-        mapOf(identity.mediaKey to row), mapOf(orphan to labels),
+        mapOf(identity.mediaKey to row), mapOf(orphan to FixedLabelCorrection(labels)),
         linkedMapOf(identity to emptySet(), orphan to linkedSetOf(local, group)), mapOf(orphan to decisions),
     )
     private lateinit var saved: ClassificationState
@@ -150,7 +150,8 @@ class PrototypeBackupTest {
     @Test fun invalidOrLossyStateNeverPublished() {
         for (invalid in listOf(
             state.updated(classifications = mapOf("wrong-key" to row)),
-            state.updated(corrections = mapOf(orphan to emptySet())),
+            state.updated(corrections = mapOf(orphan to FixedLabelCorrection(emptySet()))),
+            state.updated(schemaVersion = 2),
             state.updated(openLabelDecisions = mapOf(orphan to decisions + OpenLabelDecision("zed", null))),
             state.updated(classifications = (0..MAX_ROWS).associate { it.toString() to row }),
         )) {
@@ -159,6 +160,32 @@ class PrototypeBackupTest {
             assertTrue(key.all { it == '\u0000' })
             only()
         }
+    }
+
+    @Test fun v2CannotBeExportedOrRestoredByPrototype() = runBlocking {
+        val added = FixedLabelCorrection(emptySet(), setOf(ClassificationLabel.GAMEPLAY))
+        val v2 = state.updated(corrections = mapOf(orphan to added))
+        val source = file("source.candidate.db").apply { writeText("candidate") }
+        val exportKey = password()
+        assertThrows(ClassificationFormatException::class.java) {
+            PrototypeBackup(load = { v2 }).export(source, archive, exportKey)
+        }
+        assertTrue(exportKey.all { it == '\u0000' })
+        assertEquals("candidate", source.readText())
+        only(source)
+
+        val snapshot = file("source.json")
+        val storage = ClassificationStorage(snapshot)
+        storage.save(v2)
+        archive.outputStream().use { ClassificationRepository(storage).exportBackup(it, password()) }
+        val before = archive.readBytes()
+        val restoreKey = password()
+        assertThrows(ClassificationFormatException::class.java) { fake().restore(archive, target, restoreKey) }
+        assertTrue(restoreKey.all { it == '\u0000' })
+        assertFalse(::saved.isInitialized)
+        assertArrayEquals(before, archive.readBytes())
+        assertTrue(v2.matches(storage.load()))
+        only(source, snapshot, archive)
     }
 
     @Test fun authenticatedUnsupportedV1StillRejected() {

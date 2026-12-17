@@ -8,7 +8,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/** Design probes only. No v2 writer, migration or editable production state. */
+/** Compatibility probes for the original fixed label design. */
 class FixedLabelDesignTest {
     @get:Rule val temp = TemporaryFolder()
     private val item = MediaItem(null, "a.mp4", "video/mp4", 200, 100, "/a.mp4")
@@ -19,7 +19,7 @@ class FixedLabelDesignTest {
     @Test fun `a same named open decision cannot fill the missing fixed filter`() {
         val state = ClassificationState(
             classifications = mapOf(id.mediaKey to raw),
-            corrections = mapOf(id to setOf(ANIMATION)),
+            corrections = mapOf(id to FixedLabelCorrection(setOf(ANIMATION))),
             openLabelDecisions = mapOf(id to setOf(OpenLabelDecision("候选", GAMEPLAY.displayName))),
         )
         val row = state.classificationFor(id)!!
@@ -27,8 +27,8 @@ class FixedLabelDesignTest {
             filterClassificationRows(listOf(item to result), state, fixed, setOf(GAMEPLAY.displayName), null, "").size
         assertEquals(1, matches(row, setOf(GAME_HUD)))
         assertEquals(0, matches(row, setOf(GAME_HUD, GAMEPLAY)))
-        // Project just the proposed effective row, leaving both stored sources untouched.
-        val supplemented = row.copy(labels = row.labels + GAMEPLAY)
+        val supplemented = state.updated(corrections = mapOf(id to FixedLabelCorrection(setOf(ANIMATION), setOf(GAMEPLAY))))
+            .classificationFor(id)!!
         assertEquals(1, matches(supplemented, setOf(GAME_HUD, GAMEPLAY)))
         assertEquals(0, matches(supplemented, setOf(ANIMATION)))
         assertEquals(listOf(ANIMATION, GAME_HUD), state.classifications.getValue(id.mediaKey).labels.toList())
@@ -56,10 +56,10 @@ class FixedLabelDesignTest {
         assertEquals(unique, rekeyCorrections(unique, current, emptyMap()))
     }
 
-    @Test fun `v1 local rewrite loses an unknown addition while the strict backup rejects it`() {
+    @Test fun `v1 cannot silently lose a disguised addition on local load or backup`() {
         val file = temp.newFile()
         val storage = ClassificationStorage(file)
-        val original = ClassificationState(corrections = mapOf(id to setOf(ANIMATION)))
+        val original = ClassificationState(corrections = mapOf(id to FixedLabelCorrection(setOf(ANIMATION))))
         storage.save(original)
         val plain = file.readText()
         val extended = plain.replace(""""labels":["ANIMATION"]""", """"labels":["ANIMATION"],"addedLabels":["GAMEPLAY"]""")
@@ -68,15 +68,13 @@ class FixedLabelDesignTest {
         assertThrows(ClassificationFormatException::class.java) {
             ClassificationJson(extended.byteInputStream()).readSnapshot()
         }
-        val loaded = storage.load()
-        assertTrue(original.matches(loaded))
-        storage.save(loaded)
-        assertEquals(plain, file.readText())
+        assertThrows(ClassificationFormatException::class.java) { storage.load() }
+        assertEquals(extended, file.readText())
     }
 
     @Test fun `two different local correction rows conflict even when both are orphaned`() {
-        val local = ClassificationState(corrections = mapOf(id to linkedSetOf(ANIMATION, TRAVEL)))
-        val backup = local.updated(corrections = mapOf(id to linkedSetOf(TRAVEL, ANIMATION)))
+        val local = ClassificationState(corrections = mapOf(id to FixedLabelCorrection(linkedSetOf(ANIMATION, TRAVEL))))
+        val backup = local.updated(corrections = mapOf(id to FixedLabelCorrection(linkedSetOf(TRAVEL, ANIMATION))))
         val file = temp.newFile()
         ClassificationStorage(file).save(backup)
         fun plan(base: ClassificationState) = file.inputStream().use {

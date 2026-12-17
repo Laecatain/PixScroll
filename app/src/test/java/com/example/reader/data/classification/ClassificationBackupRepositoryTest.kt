@@ -40,12 +40,13 @@ class ClassificationBackupRepositoryTest {
     private val group = PersonGroup(UUID(1, 2), "face-group-0001")
     private val local = PersonGroup(UUID(3, 4), PersonGroup.LOCAL_GROUP)
     private val labels = linkedSetOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL)
+    private val excluded = FixedLabelCorrection(labels)
     private val row = VideoClassification(id, labels, setOf(group), linkedSetOf(OpenTag("Zed", 256), OpenTag("山", 1)))
     private val decisions = linkedSetOf(OpenLabelDecision("Zed", null), OpenLabelDecision("山", "峰"), OpenLabelDecision("A", "峰"))
 
     private fun fullState() = ClassificationState(
         mapOf(id.mediaKey to row),
-        mapOf(orphan to labels),
+        mapOf(orphan to excluded),
         linkedMapOf(id to emptySet(), orphan to linkedSetOf(local, group)),
         mapOf(orphan to decisions),
     )
@@ -162,6 +163,41 @@ class ClassificationBackupRepositoryTest {
         assertFalse(target.applyRestore(again))
     }
 
+    @Test fun `v2 corrections round trip in a v1 envelope and upgrade only on confirmation`() = runBlocking {
+        val mixed = FixedLabelCorrection(labels, linkedSetOf(ClassificationLabel.GAMEPLAY, ClassificationLabel.ANIMATION))
+        val manual = FixedLabelCorrection(emptySet(), setOf(ClassificationLabel.LIVE_ACTION))
+        val incoming = fullState().updated(corrections = linkedMapOf(id to mixed, orphan to manual))
+        val archive = archiveOf(incoming, "v2")
+        assertEquals(1, ByteBuffer.wrap(archive).getInt(8))
+        val (file, repo) = live()
+        val key = password()
+        val preview = repo.previewRestore(archive.inputStream(), key)
+        assertWiped(key)
+        assertEquals(2, preview.correctionCount)
+        assertEquals(6, preview.addedCount)
+        assertEquals(2, preview.archiveSchemaVersion)
+        assertEquals(3, preview.addedLabelCount)
+        assertTrue(preview.upgradesStorage)
+        assertEquals(1, preview.base.schemaVersion)
+        assertEquals(2, preview.merged.schemaVersion)
+        assertEquals(1, repo.state.value.schemaVersion)
+        assertFalse(file.exists())
+        assertTrue(repo.applyRestore(preview))
+        assertFalse(repo.applyRestore(preview))
+        val saved = ClassificationStorage(file).load()
+        assertTrue(incoming.matches(saved))
+        assertEquals(listOf(id, orphan), saved.corrections.keys.toList())
+        assertEquals(mixed.added.toList(), saved.corrections.getValue(id).added.toList())
+        assertTrue(manual.matches(saved.corrections.getValue(orphan)))
+        assertNull(saved.classificationFor(orphan))
+        val again = repo.previewRestore(archive.inputStream(), password())
+        assertEquals(6, again.unchangedCount)
+        assertEquals(0, again.addedLabelCount)
+        assertFalse(again.upgradesStorage)
+        assertEquals(0, again.conflictCount)
+        assertFalse(repo.applyRestore(again))
+    }
+
     @Test fun `strict export check rejects missing extra reordered and changed rows`() {
         val expected = fullState()
         fun verify(state: ClassificationState) {
@@ -172,8 +208,8 @@ class ClassificationBackupRepositoryTest {
         verify(expected)
         for (changed in listOf(
             expected.updated(classifications = emptyMap()),
-            expected.updated(corrections = expected.corrections + (id to labels)),
-            expected.updated(corrections = mapOf(orphan to labels.reversed().toSet())),
+            expected.updated(corrections = expected.corrections + (id to excluded)),
+            expected.updated(corrections = mapOf(orphan to FixedLabelCorrection(labels.reversed().toSet()))),
             expected.updated(personCorrections = emptyMap()),
             expected.updated(personCorrections = expected.personCorrections.entries.reversed().associate { it.toPair() }),
             expected.updated(openLabelDecisions = mapOf(orphan to setOf(OpenLabelDecision("Zed", "Changed")))),
@@ -191,7 +227,7 @@ class ClassificationBackupRepositoryTest {
                     17 -> "x".repeat(suffix)
                     else -> "x".repeat(7800)
                 }
-                id.copy(mediaKey = "test:$index", stamp = stamp.copy(path = "/${directory}dir/a.mp4")) to labels
+                id.copy(mediaKey = "test:$index", stamp = stamp.copy(path = "/${directory}dir/a.mp4")) to excluded
             }
             return ClassificationState(corrections = corrections)
         }
@@ -226,13 +262,13 @@ class ClassificationBackupRepositoryTest {
         val localDecision = setOf(OpenLabelDecision("Zed", "Local"))
         val current = ClassificationState(
             classifications = linkedMapOf("k1" to localConflict, "k2" to unchanged),
-            corrections = mapOf(id to setOf(ClassificationLabel.HD)),
+            corrections = mapOf(id to FixedLabelCorrection(setOf(ClassificationLabel.HD))),
             personCorrections = mapOf(id to emptySet()),
             openLabelDecisions = mapOf(id to localDecision),
         )
         val backup = ClassificationState(
             classifications = linkedMapOf("k1" to row.copy(labels = labels), "k2" to unchanged, "k-old" to oldRow),
-            corrections = linkedMapOf(id to labels, oldIdentity to labels),
+            corrections = linkedMapOf(id to excluded, oldIdentity to excluded),
             personCorrections = linkedMapOf(id to setOf(group), oldIdentity to emptySet()),
             openLabelDecisions = linkedMapOf(id to decisions, oldIdentity to decisions),
         )
@@ -251,8 +287,8 @@ class ClassificationBackupRepositoryTest {
         assertEquals(oldIdentity, plan.state.classifications.getValue("k-old").identity)
         assertEquals(oldRow, plan.state.classifications.getValue("k-old"))
 
-        assertEquals(setOf(ClassificationLabel.HD), plan.state.corrections.getValue(id))
-        assertEquals(labels, plan.state.corrections.getValue(oldIdentity))
+        assertTrue(current.corrections.getValue(id).matches(plan.state.corrections.getValue(id)))
+        assertTrue(excluded.matches(plan.state.corrections.getValue(oldIdentity)))
         assertTrue(plan.state.personCorrections.containsKey(id))
         assertTrue(plan.state.personCorrections.getValue(id).isEmpty())
         assertTrue(plan.state.personCorrections.containsKey(oldIdentity))
@@ -281,13 +317,13 @@ class ClassificationBackupRepositoryTest {
         val archivedDecision = linkedSetOf(OpenLabelDecision("山", "峰"), OpenLabelDecision("Zed", null))
         val current = ClassificationState(
             classifications = linkedMapOf(id.mediaKey to localRow, exact.mediaKey to exactRow),
-            corrections = mapOf(id to linkedSetOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL)),
+            corrections = mapOf(id to excluded),
             personCorrections = mapOf(id to linkedSetOf(groupA, groupB)),
             openLabelDecisions = mapOf(id to localDecision),
         )
         val backup = ClassificationState(
             classifications = linkedMapOf(id.mediaKey to archivedRow, exact.mediaKey to exactRow),
-            corrections = mapOf(id to linkedSetOf(ClassificationLabel.TRAVEL, ClassificationLabel.HD)),
+            corrections = mapOf(id to FixedLabelCorrection(labels.reversed().toSet())),
             personCorrections = mapOf(id to linkedSetOf(groupB, groupA)),
             openLabelDecisions = mapOf(id to archivedDecision),
         )
@@ -300,7 +336,7 @@ class ClassificationBackupRepositoryTest {
         assertEquals(listOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL), plan.state.classifications.getValue(id.mediaKey).labels.toList())
         assertEquals(listOf(groupA, groupB), plan.state.classifications.getValue(id.mediaKey).personGroups.toList())
         assertEquals(listOf("Zed", "山"), plan.state.classifications.getValue(id.mediaKey).openTags.map { it.name })
-        assertEquals(listOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL), plan.state.corrections.getValue(id).toList())
+        assertTrue(excluded.matches(plan.state.corrections.getValue(id)))
         assertEquals(listOf(groupA, groupB), plan.state.personCorrections.getValue(id).toList())
         assertEquals(listOf("Zed", "山"), plan.state.openLabelDecisions.getValue(id).map { it.candidate })
     }
@@ -334,7 +370,7 @@ class ClassificationBackupRepositoryTest {
         val refreshed = target.previewRestore(archive.inputStream(), password())
         assertEquals(1, refreshed.addedCount)
         assertTrue(target.applyRestore(refreshed))
-        assertEquals(setOf(ClassificationLabel.HD), target.state.value.corrections.getValue(localId))
+        assertEquals(setOf(ClassificationLabel.HD), target.state.value.corrections.getValue(localId).excluded)
         assertEquals(2, target.state.value.classifications.size)
         assertTrue(target.state.value.classifications.containsKey("incoming"))
         assertEquals(ClassificationLabel.TRAVEL, target.state.value.classifications.getValue("incoming").labels.single())
@@ -351,12 +387,12 @@ class ClassificationBackupRepositoryTest {
     @Test fun `cold confirmation rejects a disk order change without publishing either snapshot`() = runBlocking {
         val (file, target) = live()
         val storage = ClassificationStorage(file)
-        storage.save(ClassificationState(corrections = mapOf(orphan to labels)))
+        storage.save(ClassificationState(corrections = mapOf(orphan to excluded)))
         val initial = target.state.value
         val archive = archiveOf(fullState(), "incoming")
         val preview = target.previewRestore(archive.inputStream(), password())
         assertTrue(preview.addedCount > 0)
-        val changed = ClassificationState(corrections = mapOf(orphan to labels.reversed().toSet()))
+        val changed = ClassificationState(corrections = mapOf(orphan to FixedLabelCorrection(labels.reversed().toSet())))
         storage.save(changed)
         val bytes = file.readBytes()
         assertFalse(target.applyRestore(preview))
@@ -366,10 +402,11 @@ class ClassificationBackupRepositoryTest {
         assertTrue(changed.matches(target.state.value))
     }
 
-    @Test fun `failed atomic save leaves state and file unchanged and preview can be retried`() = runBlocking {
+    @Test fun `failed atomic upgrade leaves v1 state and file unchanged and preview can be retried`() = runBlocking {
         val archive = archiveOf(
             ClassificationState(
                 classifications = mapOf("incoming" to VideoClassification(VideoIdentity("incoming", stamp), setOf(ClassificationLabel.TRAVEL), emptySet())),
+                corrections = mapOf(id to FixedLabelCorrection(emptySet(), setOf(ClassificationLabel.GAMEPLAY))),
             ),
             "incoming",
         )
@@ -382,6 +419,8 @@ class ClassificationBackupRepositoryTest {
         if (loaded) target.load()
         val beforeState = target.state.value
         val preview = target.previewRestore(archive.inputStream(), password())
+        assertEquals(1, preview.base.schemaVersion)
+        assertEquals(2, preview.merged.schemaVersion)
         assertSame(beforeState, target.state.value)
         val beforeBytes = targetFile.readBytes()
         val blocker = File(targetFile.path + ".new")
@@ -400,6 +439,8 @@ class ClassificationBackupRepositoryTest {
             assertTrue(blocker.delete())
         }
         assertTrue(target.applyRestore(preview))
+        assertEquals(2, target.state.value.schemaVersion)
+        assertEquals(setOf(ClassificationLabel.GAMEPLAY), target.state.value.corrections.getValue(id).added)
         assertTrue(target.state.value.classifications.containsKey("incoming"))
         assertEquals(row, target.state.value.classifications[id.mediaKey])
         assertEquals(2, target.state.value.classifications.size)
@@ -437,7 +478,7 @@ class ClassificationBackupRepositoryTest {
         val inventory = listOf(InventoryRow(id.mediaKey, stamp, true))
         val opened = checkNotNull(repo.openLabelReview(id, inventory))
         val edited = checkNotNull(repo.changeOpenLabel(opened, OpenLabelAction.Review("Zed", "Mountain"), inventory))
-        val archive = archiveOf(initial.updated(corrections = initial.corrections + (id to labels)), "incoming")
+        val archive = archiveOf(initial.updated(corrections = initial.corrections + (id to excluded)), "incoming")
         val preview = repo.previewRestore(archive.inputStream(), password())
         assertEquals(1, preview.addedCount)
         val saved = file.readBytes()
@@ -586,7 +627,7 @@ class ClassificationBackupRepositoryTest {
     @Test fun `authenticated duplicate keys are rejected even when local rows conflict`() {
         val (file, target) = live()
         ClassificationStorage(file).save(fullState().updated(
-            corrections = mapOf(id to labels), openLabelDecisions = mapOf(id to decisions),
+            corrections = mapOf(id to excluded), openLabelDecisions = mapOf(id to decisions),
         ))
         runBlocking { target.load() }
         val before = target.state.value
@@ -595,6 +636,8 @@ class ClassificationBackupRepositoryTest {
             """"mediaKey":"k1","name":"a.mp4","path":"/s/a.mp4","size":100,"dateModified":$modified"""
         val first = """{${fields(1)},"labels":["HD"]}"""
         val other = """{${fields(2)},"labels":["HD"]}"""
+        val manual = """{${fields(1)},"labels":[],"addedLabels":["GAMEPLAY"]}"""
+        val mixed = """{${fields(1)},"labels":["HD"],"addedLabels":["GAMEPLAY"]}"""
         val groupEdit = """{${fields(1)},"personGroups":[]}"""
         val decision = """{${fields(1)},"decisions":[{"candidate":"Zed"}]}"""
         fun archive(imports: String = "", exclusions: String = "", groups: String = "", choices: String = "") =
@@ -605,6 +648,9 @@ class ClassificationBackupRepositoryTest {
             archive(imports = "$first,$other"),
             archive(exclusions = "$first,$first"),
             archive(exclusions = "$other,$other"),
+            archive(exclusions = mixed),
+            seal("""{"classifications":[],"corrections":[$manual,$mixed],"schemaVersion":2}""".toByteArray()),
+            seal("""{"classifications":[],"corrections":[$manual,$other],"schemaVersion":2}""".toByteArray()),
             archive(groups = "$groupEdit,$groupEdit"),
             archive(choices = "$decision,$decision"),
         )) {
@@ -620,8 +666,9 @@ class ClassificationBackupRepositoryTest {
         assertEquals(3, preview.conflictCount)
         assertEquals(1, preview.unchangedCount)
         assertEquals(1, preview.addedCount)
-        assertEquals(labels, preview.merged.corrections[id])
-        assertEquals(setOf(ClassificationLabel.HD), preview.merged.corrections[id.copy(stamp = stamp.copy(dateModified = 2))])
+        assertTrue(excluded.matches(preview.merged.corrections.getValue(id)))
+        val otherId = id.copy(stamp = stamp.copy(dateModified = 2))
+        assertEquals(setOf(ClassificationLabel.HD), preview.merged.corrections.getValue(otherId).excluded)
     }
 
     @Test fun `an extra local v1 dictionary cannot survive export or a normal edit`() = runBlocking {
@@ -649,7 +696,7 @@ class ClassificationBackupRepositoryTest {
         assertArrayEquals(extended, file.readBytes())
         repo.setExcluded(id, ClassificationLabel.HD, true)
         assertFalse(file.readText().contains("personalAliases"))
-        assertEquals(setOf(ClassificationLabel.HD), storage.load().corrections[id])
+        assertEquals(setOf(ClassificationLabel.HD), storage.load().corrections.getValue(id).excluded)
     }
 
     @Test fun `unsupported authenticated snapshot is rejected without touching state or file`() {

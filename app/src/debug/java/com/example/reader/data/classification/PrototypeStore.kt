@@ -10,6 +10,13 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
+/** The prototype's single exclusion table cannot round-trip v2, even after the last addition is removed. */
+internal fun ClassificationState.requirePrototypeV1() {
+    if (schemaVersion != 1 || corrections.values.any { it.added.isNotEmpty() }) {
+        invalidClassification("The SQLite prototype only supports v1 snapshots")
+    }
+}
+
 /** Debug only. Caller owns an exclusive, private, non-backed-up directory and serializes edits. */
 internal class PrototypeStore private constructor(private val db: SQLiteDatabase) : Closeable {
     companion object {
@@ -113,6 +120,7 @@ internal class PrototypeStore private constructor(private val db: SQLiteDatabase
     fun initialize(state: ClassificationState) = initialize(state, null)
 
     fun initialize(state: ClassificationState, sourceDigest: String?) = transaction {
+        state.requirePrototypeV1()
         require(sourceDigest == null || digest.matches(sourceDigest))
         // The singleton insertion fails even on a second initialization with an empty snapshot.
         insert("meta", 1, sourceDigest, 1, 1)
@@ -122,7 +130,7 @@ internal class PrototypeStore private constructor(private val db: SQLiteDatabase
             require(row.identity.mediaKey == key)
             imported(id(row.identity), pos.toLong(), row)
         }
-        state.corrections.entries.forEachIndexed { pos, (key, labels) -> excluded(id(key), pos.toLong(), labels) }
+        state.corrections.entries.forEachIndexed { pos, (key, row) -> excluded(id(key), pos.toLong(), row) }
         state.personCorrections.entries.forEachIndexed { pos, (key, groups) -> override(id(key), pos.toLong(), groups) }
         state.openLabelDecisions.entries.forEachIndexed { pos, (key, edits) -> decisions(id(key), pos.toLong(), edits) }
     }
@@ -130,7 +138,7 @@ internal class PrototypeStore private constructor(private val db: SQLiteDatabase
     /** Already-resolved edits only. Missing keys are untouched, null deletes, empty overrides persist. */
     fun patch(
         classifications: Map<String, VideoClassification?> = emptyMap(),
-        corrections: Map<VideoIdentity, Set<ClassificationLabel>?> = emptyMap(),
+        corrections: Map<VideoIdentity, FixedLabelCorrection?> = emptyMap(),
         personCorrections: Map<VideoIdentity, Set<PersonGroup>?> = emptyMap(),
         openLabelDecisions: Map<VideoIdentity, Set<OpenLabelDecision>?> = emptyMap(),
     ) = transaction {
@@ -202,9 +210,10 @@ internal class PrototypeStore private constructor(private val db: SQLiteDatabase
         row.openTags.forEachIndexed { n, tag -> insert("tag", i, keyOf(tag.name), tag.name, tag.supportFrames, n) }
     }
 
-    private fun excluded(i: Long, pos: Long, labels: Set<ClassificationLabel>) {
-        require(labels.isNotEmpty())
-        labels.forEachIndexed { n, label -> insert("excluded", i, label.id, pos, n) }
+    private fun excluded(i: Long, pos: Long, row: FixedLabelCorrection) {
+        require(row.added.isEmpty()) { "The SQLite prototype only supports exclusions" }
+        row.validate()
+        row.excluded.forEachIndexed { n, label -> insert("excluded", i, label.id, pos, n) }
     }
 
     private fun override(i: Long, pos: Long, groups: Set<PersonGroup>) {
@@ -281,7 +290,10 @@ internal class PrototypeStore private constructor(private val db: SQLiteDatabase
             check(getString(1) == keyOf(getString(2)) && getString(4) == getString(3)?.let(::keyOf))
             OpenLabelDecision(getString(2), getString(3))
         }
-        ClassificationState(imported, excluded.mapKeys { ids.getValue(it.key) }, overrides, decisions.mapKeys { ids.getValue(it.key) })
+        ClassificationState(
+            imported, excluded.entries.associate { (i, labels) -> ids.getValue(i) to FixedLabelCorrection(labels) },
+            overrides, decisions.mapKeys { ids.getValue(it.key) }, schemaVersion = 1,
+        )
     }
 
     private fun Cursor.group(local: Boolean): PersonGroup {

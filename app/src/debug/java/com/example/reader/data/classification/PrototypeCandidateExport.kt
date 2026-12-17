@@ -58,6 +58,7 @@ internal fun exportCandidate(
         val digest = Files.newOutputStream(copy.toPath(), CREATE_NEW).use { boundedDigest(source, size, it) }
         digest to load(copy)
     }
+    state.requirePrototypeV1()
     withPrototypeScratch(target) { staged ->
         write(staged, state)
         // meta.sourceDigest identifies the original v1, not edits committed since migration.

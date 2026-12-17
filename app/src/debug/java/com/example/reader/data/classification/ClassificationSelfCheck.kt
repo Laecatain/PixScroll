@@ -66,6 +66,7 @@ internal class ClassificationSelfCheck(private val stop: AtomicBoolean) {
         val source = File(directory, "synthetic.json")
         val candidate = File(directory, "synthetic.candidate.db")
         val travel = setOf(ClassificationLabel.TRAVEL)
+        val exclusion = FixedLabelCorrection(travel)
         val ids = (1..2).map { n ->
             VideoIdentity("test:$n", VideoStamp("$n.mp4", "/synthetic/$n.mp4", 5000000000L, n.toLong()))
         }
@@ -76,11 +77,11 @@ internal class ClassificationSelfCheck(private val stop: AtomicBoolean) {
             classifications = ids.associate { id ->
                 id.mediaKey to VideoClassification(id, travel, setOf(group), setOf(OpenTag("山", 2)))
             },
-            corrections = mapOf(second.copy(stamp = second.stamp.copy(dateModified = 3)) to travel),
+            corrections = mapOf(second.copy(stamp = second.stamp.copy(dateModified = 3)) to exclusion),
             personCorrections = mapOf(first to emptySet()),
             openLabelDecisions = mapOf(first to setOf(OpenLabelDecision("山", "峰"))),
         )
-        val after = before.updated(corrections = before.corrections + (first to travel))
+        val after = before.updated(corrections = before.corrections + (first to exclusion))
         val bytes = step("合成 v1") {
             ClassificationStorage(source).save(before)
             source.readBytes()
@@ -97,7 +98,7 @@ internal class ClassificationSelfCheck(private val stop: AtomicBoolean) {
             }
             val old = step("分页与续读") { store.checkPages(visible, ids) }
             step("提交 patch") {
-                store.patch(corrections = mapOf(first to travel))
+                store.patch(corrections = mapOf(first to exclusion))
                 store.verifyState(after)
                 check(store.page(visible, PrototypeFilter(labels = travel)).items == listOf(second))
             }
@@ -106,12 +107,18 @@ internal class ClassificationSelfCheck(private val stop: AtomicBoolean) {
                 store.checkPages(visible, ids)
             }
             step("失败 patch 回滚与续页保留") {
-                // Delete an imported row and its children before excluded() rejects the empty set.
-                expectInvalid {
-                    store.patch(classifications = mapOf(second.mediaKey to null), corrections = mapOf(first to emptySet()))
+                // Delete an imported row and its children before excluded() rejects the correction.
+                val invalidRows = listOf(
+                    FixedLabelCorrection(emptySet()),
+                    FixedLabelCorrection(travel, setOf(ClassificationLabel.GAMEPLAY)),
+                )
+                for (invalid in invalidRows) {
+                    expectInvalid {
+                        store.patch(classifications = mapOf(second.mediaKey to null), corrections = mapOf(first to invalid))
+                    }
+                    store.verifyState(after)
+                    check(store.page(visible, after = current, size = 1).items == listOf(second))
                 }
-                store.verifyState(after)
-                check(store.page(visible, after = current, size = 1).items == listOf(second))
             }
             current
         }

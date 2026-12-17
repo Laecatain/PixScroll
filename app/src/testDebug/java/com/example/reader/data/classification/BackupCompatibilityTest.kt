@@ -32,7 +32,7 @@ class BackupCompatibilityTest {
         assertEquals(1, preview.addedCount)
         assertTrue(repo.applyRestore(preview))
         val id = VideoIdentity("synthetic:1", VideoStamp("a.mp4", "/s/a.mp4", 1, 2))
-        val expected = mapOf(id to setOf(ClassificationLabel.HD))
+        val expected = mapOf(id to FixedLabelCorrection(setOf(ClassificationLabel.HD)))
         assertEquals(expected, ClassificationStorage(live).load().corrections)
 
         val archive = File(root, "export.pxbackup")
@@ -43,6 +43,7 @@ class BackupCompatibilityTest {
             reopen = { staged, digest -> assertEquals(digest, staged.readText()); restored },
         )
         PrototypeBackup(migration).restore(archive, File(root, "test.candidate.db"), "New-合成-password".toCharArray())
+        assertEquals(1, restored.schemaVersion)
         assertEquals(expected, restored.corrections)
     }
 }

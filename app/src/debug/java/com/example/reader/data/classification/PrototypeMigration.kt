@@ -30,13 +30,16 @@ internal class PrototypeMigration(
         val state = Files.newInputStream(source.toPath(), NOFOLLOW_LINKS).use {
             ClassificationJson(DigestInputStream(it, hash)).readSnapshot()
         }
+        state.requirePrototypeV1()
         val bytes = hash.digest()
         val digest = bytes.joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
         val directory = Files.createTempDirectory(target.parentFile!!.toPath(), "migration-").toFile()
         val staged = File(directory, "verified.candidate.db")
         try {
             initialize(staged, state, digest)
-            check(state.matches(reopen(staged, digest))) { "Candidate differs from v1" }
+            val candidate = reopen(staged, digest)
+            candidate.requirePrototypeV1()
+            check(state.matches(candidate)) { "Candidate differs from v1" }
             check(Files.isRegularFile(staged.toPath(), NOFOLLOW_LINKS))
             check(directory.listFiles()?.singleOrNull() == staged) { "Candidate is not standalone" }
             // Check the original bytes again, not just parsed values or timestamps.

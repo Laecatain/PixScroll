@@ -76,7 +76,7 @@ object ClassificationScaleBenchmark {
         count: Int, padding: String = "", local: Boolean = false, omitLast: Boolean = false,
     ): ClassificationState {
         val videos = linkedMapOf<String, VideoClassification>()
-        val exclusions = linkedMapOf<VideoIdentity, Set<ClassificationLabel>>()
+        val exclusions = linkedMapOf<VideoIdentity, FixedLabelCorrection>()
         val overrides = linkedMapOf<VideoIdentity, Set<PersonGroup>>()
         val decisions = linkedMapOf<VideoIdentity, Set<OpenLabelDecision>>()
         for (i in 1..count) {
@@ -87,7 +87,7 @@ object ClassificationScaleBenchmark {
             val labels = if (local && i == 1) setOf(ClassificationLabel.TRAVEL, ClassificationLabel.HD)
                 else setOf(ClassificationLabel.HD, ClassificationLabel.TRAVEL)
             videos[id.mediaKey] = VideoClassification(id, labels, groups)
-            if (i % 10 == 0) exclusions[id] = setOf(ClassificationLabel.HD)
+            if (i % 10 == 0) exclusions[id] = FixedLabelCorrection(setOf(ClassificationLabel.HD))
             if (i % 20 == 0) overrides[id] = emptySet()
             if (i % 5 == 0 && !(omitLast && i == count)) decisions[id] = setOf(
                 OpenLabelDecision("Sky", "Blue"), OpenLabelDecision("Lake", "Water"), OpenLabelDecision("Fog", null),
