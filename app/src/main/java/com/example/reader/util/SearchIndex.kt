@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import com.example.reader.data.model.MediaItem
 import java.io.File
+import java.nio.file.Files
 
 /**
  * Thread-safe in-memory search index for [MediaItem].
@@ -217,7 +218,7 @@ class SearchIndex {
     fun upsert(newEntries: List<SearchableMediaEntry>) {
         if (newEntries.isEmpty()) return
         synchronized(lock) {
-            val map = entries.associateBy { it.id }.toMutableMap()
+            val map = entries.associateByTo(LinkedHashMap(entries.size + newEntries.size)) { it.id }
             newEntries.forEach { map[it.id] = it }
             entries = map.values.toList()
         }
@@ -291,13 +292,14 @@ class SearchIndex {
      */
     fun saveToDisk(cacheDir: File) {
         val snapshot = entries
-        if (snapshot.isEmpty()) return
         try {
-            val json = encodeToCompactJson(snapshot)
             val target = File(cacheDir, CACHE_FILE)
-            val tmp = File(cacheDir, "$CACHE_FILE.tmp")
-            tmp.writeText(json)
-            tmp.renameTo(target)
+            if (snapshot.isEmpty()) {
+                Files.deleteIfExists(target.toPath())
+                return
+            }
+            val json = encodeToCompactJson(snapshot)
+            target.writeCacheAtomically { it.write(json) }
         } catch (_: Exception) { }
     }
 

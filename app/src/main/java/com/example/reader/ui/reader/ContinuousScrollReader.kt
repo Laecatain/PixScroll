@@ -35,7 +35,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
-import coil.request.Parameters
+import com.example.reader.util.videoFrameParameters
 import coil.size.Size
 import com.example.reader.data.model.MediaItem
 import com.example.reader.ui.theme.ThemeState
@@ -430,13 +430,13 @@ internal fun clampPanOffset(
 // ═══════════════════════════════════ 视频缩略图 ═══════════════════════════════════
 
 @Composable
-private fun VideoThumbnail(item: MediaItem, onClick: () -> Unit, screenWidthPx: Float, videoCoverStrategy: VideoCoverStrategy = VideoCoverStrategy.EXACT_1S) {
+private fun VideoThumbnail(item: MediaItem, onClick: () -> Unit, screenWidthPx: Float, videoCoverStrategy: VideoCoverStrategy) {
     val context = LocalContext.current
-    val model = remember(item.uri, screenWidthPx) {
+    val model = remember(item.uri, item.dateModified, item.size, screenWidthPx, videoCoverStrategy) {
         ImageRequest.Builder(context)
             .data(item.uri)
             .size(screenWidthPx.toInt())
-            .parameters(Parameters.Builder().set("video_cover_strategy", videoCoverStrategy.name).build())
+            .parameters(item.videoFrameParameters(videoCoverStrategy))
             .crossfade(150)
             .memoryCachePolicy(CachePolicy.ENABLED)
             .diskCachePolicy(CachePolicy.ENABLED)

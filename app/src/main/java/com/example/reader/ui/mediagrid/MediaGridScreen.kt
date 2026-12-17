@@ -54,7 +54,7 @@ import kotlinx.coroutines.runBlocking
 fun MediaGridScreen(
     parentId: Long,
     mediaType: Int? = null,
-    onImageClick: (index: Int) -> Unit,
+    onImageClick: (index: Int, targetUri: String?) -> Unit,
     onVideoClick: (path: String, thumbnailPath: String?) -> Unit,
     onBack: () -> Unit,
     viewModel: ReaderViewModel = viewModel(
@@ -212,7 +212,7 @@ fun MediaGridScreen(
                                             }
                                         }
                                     } else {
-                                        onImageClick(index)
+                                        onImageClick(index, item.uri?.toString())
                                     }
                                 }
                             )

@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.5.0"
+        versionCode = 6
+        versionName = "1.5.1"
     }
 
     buildTypes {

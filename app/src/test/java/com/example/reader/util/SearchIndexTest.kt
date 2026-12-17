@@ -446,6 +446,15 @@ class SearchIndexTest {
 
     // Helpers
 
+    @Test
+    fun `upsert keeps order and previous snapshot when replacing duplicate IDs`() {
+        val idx = buildSampleIndex()
+        val before = idx.snapshot()
+        idx.upsert(listOf(makeEntry(4, "new.jpg"), makeEntry(2, "old.jpg"), makeEntry(2, "last.jpg")))
+        assertEquals(listOf("cat.jpg", "dog.png", "zoo.mp4"), before.map { it.name })
+        assertEquals(listOf("cat.jpg", "last.jpg", "zoo.mp4", "new.jpg"), idx.snapshot().map { it.name })
+    }
+
     private fun makeEntry(
         id: Long,
         name: String,

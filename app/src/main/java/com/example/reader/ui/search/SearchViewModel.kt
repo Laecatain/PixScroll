@@ -118,7 +118,9 @@ class SearchViewModel(
                     isLoading = false, hasSearched = true,
                     error = errors.joinToString("；") { it.message ?: "搜索失败" }.ifEmpty { null }
                 )
-                synchronized(searchCache) { searchCache[trimmedQuery.lowercase()] = newState }
+                if (errors.isEmpty()) {
+                    synchronized(searchCache) { searchCache[key] = newState }
+                }
                 _state.value = newState
             } catch (e: CancellationException) {
                 throw e

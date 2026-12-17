@@ -30,7 +30,6 @@ import com.example.reader.util.VideoCoverStrategy
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -40,12 +39,18 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import com.example.reader.util.PreferenceKeys
 import com.example.reader.util.dataStore
 
 enum class SortMode { NAME, DATE, SIZE }
 enum class SortOrder { ASC, DESC }
+
+internal fun mediaVisibilityClause(sdk: Int): String = buildString {
+    if (sdk >= Build.VERSION_CODES.Q) append(" AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0")
+    if (sdk >= Build.VERSION_CODES.R) append(" AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0")
+}
 
 interface MediaRepository {
     fun getAllFolders(
@@ -72,8 +77,9 @@ interface MediaRepository {
 
     fun searchFolders(query: String): Flow<List<MediaFolder>>
 
-    /** 重置扫描锁，供取消 Job 后调用 */
-    fun resetFolderScanLock() {}
+    fun cachedFolders(): List<MediaFolder>? = null
+    suspend fun persistCovers(source: List<MediaFolder>, updated: List<MediaFolder>,
+                              strategy: FolderCoverStrategy, video: VideoCoverStrategy) {}
 
     /**
      * 检查所有文件夹里"文件时间与媒体库记录不一致"的文件，交给 MediaScanner 重扫。
@@ -96,12 +102,19 @@ class AndroidMediaRepository(
 ) : MediaRepository {
 
     private val unifiedUri = MediaStore.Files.getContentUri("external")
-    private var cachedHiddenParents: Set<Long>? = null
-    @Volatile
-    private var allFoldersCache: List<MediaFolder>? = null
-    @Volatile
-    private var isFolderScanRunning = false
-    val searchIndex = SearchIndex()
+    private val scans = FolderScans()
+    override fun cachedFolders() = scans.current.folders
+
+    override suspend fun persistCovers(source: List<MediaFolder>, updated: List<MediaFolder>,
+                                       strategy: FolderCoverStrategy, video: VideoCoverStrategy) {
+        withContext(Dispatchers.IO) {
+            scans.exclusive { snapshot ->
+                if (snapshot.folders !== source) return@exclusive
+                snapshot.folders = updated
+                cacheDir?.let { FolderCache.saveFolders(it, updated, strategy.name, video.name) }
+            }
+        }
+    }
 
     /** 重扫去重：防止"重扫 → 通知 → 重新加载 → 再重扫"的循环。 */
     private val rescanDeduper = RescanDeduper()
@@ -113,8 +126,7 @@ class AndroidMediaRepository(
     override val mediaStoreChanges: SharedFlow<Unit> = _mediaStoreChanges
 
     init {
-        cacheDir?.let { searchIndex.loadFromDisk(it) }
-        cachedHiddenParents = cacheDir?.let { FolderCache.loadHiddenParents(it) }?.takeIf { it.isNotEmpty() }
+        cacheDir?.let { scans.current.index.base.loadFromDisk(it) }
         val initStrategies = try {
             val prefs = runBlocking { context.dataStore.data.first() }
             Pair(
@@ -122,7 +134,7 @@ class AndroidMediaRepository(
                 prefs[PreferenceKeys.VIDEO_COVER_STRATEGY] ?: "EXACT_1S"
             )
         } catch (_: Exception) { Pair("LATEST", "EXACT_1S") }
-        allFoldersCache = cacheDir?.let {
+        scans.current.folders = cacheDir?.let {
             FolderCache.loadFolders(it,
                 expectedFolderCoverStrategy = initStrategies.first,
                 expectedVideoCoverStrategy = initStrategies.second)
@@ -132,7 +144,6 @@ class AndroidMediaRepository(
                 folder.copy(coverImageUri = null, coverThumbnailPath = null)
             } else folder
         }
-        Log.d(TAG, "init: indexLoaded=${searchIndex.isBuilt} hiddenCached=${cachedHiddenParents != null} foldersCached=${allFoldersCache != null}")
         registerMediaObserver()
     }
 
@@ -144,9 +155,7 @@ class AndroidMediaRepository(
                 override fun onChange(selfChange: Boolean) {
                     // MediaStore mutations invalidate every derived snapshot. Searches must
                     // fall back to the resolver until the next folder scan rebuilds them.
-                    allFoldersCache = null
-                    cachedHiddenParents = null
-                    searchIndex.clear()
+                    scans.invalidate()
                     _mediaStoreChanges.tryEmit(Unit)
                 }
             }
@@ -180,13 +189,23 @@ class AndroidMediaRepository(
         coverSortMode: SortMode,
         coverSortOrder: SortOrder
     ): Flow<List<MediaFolder>> = flow {
-        // 防止重复扫描：上一次还在跑就跳过，避免 IO 风暴
-        if (isFolderScanRunning) {
-            allFoldersCache?.let { emit(it) }
-            return@flow
+        val folders = scans.exclusive { snapshot ->
+            scanFolders(snapshot, sortMode, sortOrder, includeHidden, folderCoverStrategy,
+                videoCoverStrategy, coverSortMode, coverSortOrder)
         }
-        isFolderScanRunning = true
-        try {
+        if (cachedFolders() === folders) emit(folders)
+    }.flowOn(Dispatchers.IO)
+
+    private suspend fun scanFolders(
+        snapshot: FolderScans.Snapshot,
+        sortMode: SortMode = SortMode.DATE,
+        sortOrder: SortOrder = SortOrder.DESC,
+        includeHidden: Boolean = false,
+        folderCoverStrategy: FolderCoverStrategy = FolderCoverStrategy.LATEST,
+        videoCoverStrategy: VideoCoverStrategy = VideoCoverStrategy.EXACT_1S,
+        coverSortMode: SortMode = SortMode.DATE,
+        coverSortOrder: SortOrder = SortOrder.DESC
+    ): List<MediaFolder> {
         val selection = StringBuilder(
             "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)"
         )
@@ -195,13 +214,10 @@ class AndroidMediaRepository(
             MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            selection.append(" AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0")
-            selection.append(" AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0")
-        }
+        selection.append(mediaVisibilityClause(Build.VERSION.SDK_INT))
 
         if (!includeHidden) {
-            val hiddenParents = getHiddenFolderParentIds()
+            val hiddenParents = getHiddenFolderParentIds(snapshot)
             if (hiddenParents.isNotEmpty()) {
                 val placeholders = hiddenParents.joinToString(",") { "?" }
                 selection.append(" AND ${MediaStore.Files.FileColumns.PARENT} NOT IN ($placeholders)")
@@ -223,13 +239,13 @@ class AndroidMediaRepository(
             selection.toString(),
             selectionArgs.toTypedArray(),
             fullSort
-        )
+        ) ?: error("MediaStore folder query unavailable")
 
         val folderMap = linkedMapOf<Long, FolderAccumulator>()
         val searchBuilder = SearchIndex.Builder()
         val knownFilePaths = mutableSetOf<String>()
 
-        cursor?.use {
+        cursor.use {
             val idCol = it.getColumnIndex(MediaStore.Files.FileColumns._ID)
             val nameCol = it.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
             val parentCol = it.getColumnIndex(MediaStore.Files.FileColumns.PARENT)
@@ -246,6 +262,7 @@ class AndroidMediaRepository(
             val heightCol = it.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
 
             while (it.moveToNext()) {
+                currentCoroutineContext().ensureActive()
                 val parent = if (parentCol >= 0) it.getLong(parentCol) else continue
                 val data = if (dataCol >= 0) it.getString(dataCol) ?: "" else ""
                 if (data.isNotEmpty()) knownFilePaths.add(data)
@@ -262,96 +279,23 @@ class AndroidMediaRepository(
                 val w = if (widthCol >= 0) it.getInt(widthCol) else 0
                 val h = if (heightCol >= 0) it.getInt(heightCol) else 0
 
+                val dateTaken = if (dateCol >= 0) it.getLong(dateCol) else 0L
+                val effectiveDate = mediaDateSec(dateTaken, dateModified)
                 val acc = folderMap.getOrPut(parent) {
                     val bucket = if (bucketCol >= 0) it.getString(bucketCol) ?: "Unknown" else "Unknown"
                     val folderPath = if (data.isNotEmpty()) data.substringBeforeLast("/") else ""
                     FolderAccumulator(
-                        parent = parent,
-                        folderName = bucket,
-                        folderPath = folderPath,
-                        coverId = fileId,
-                        coverMimeType = mime,
-                        coverPath = data,
-                        coverDateModified = dateModified,
-                        coverSize = size,
-                        mediaCount = 0,
-                        maxDate = 0L
+                        parent, bucket, folderPath,
+                        CoverCandidate(fileId, mime, data, name, size, dateModified, effectiveDate),
+                        FolderCoverPicker(folderCoverStrategy, coverSortMode, coverSortOrder)
                     )
                 }
-
                 acc.mediaCount++
-                if (isImage) acc.hasImage = true
                 if (isVideo) acc.hasVideo = true
-                val dateTaken = if (dateCol >= 0) it.getLong(dateCol) else 0L
-                val effectiveDate = if (dateTaken > 0) dateTaken else dateModified
-                if (effectiveDate > acc.maxDate) acc.maxDate = effectiveDate
-
-                // Track earliest/latest/random candidates for cover strategy
+                acc.maxDate = maxOf(acc.maxDate, effectiveDate)
                 if (isImage) {
-                    if (effectiveDate < acc.earliestCoverDate) {
-                        acc.earliestCoverDate = effectiveDate
-                        acc.earliestCoverId = fileId
-                        acc.earliestCoverMime = mime
-                        acc.earliestCoverPath = data
-                        acc.earliestCoverSize = size
-                    }
-                    if (effectiveDate > acc.latestCoverDate) {
-                        acc.latestCoverDate = effectiveDate
-                        acc.latestCoverId = fileId
-                        acc.latestCoverMime = mime
-                        acc.latestCoverPath = data
-                        acc.latestCoverSize = size
-                    }
-                    acc.randomCount++
-                    if (kotlin.random.Random.nextInt(acc.randomCount) == 0) {
-                        acc.randomCoverId = fileId
-                        acc.randomCoverMime = mime
-                        acc.randomCoverPath = data
-                        acc.randomCoverDate = effectiveDate
-                        acc.randomCoverSize = size
-                    }
-                    // Track first/last by name
-                    val nameLower = name.lowercase()
-                    if (acc.nameFirstCoverId < 0 || nameLower < acc.nameFirstCoverName) {
-                        acc.nameFirstCoverName = nameLower
-                        acc.nameFirstCoverId = fileId
-                        acc.nameFirstCoverMime = mime
-                        acc.nameFirstCoverPath = data
-                        acc.nameFirstCoverSize = size
-                        acc.nameFirstCoverDateModified = dateModified
-                    }
-                    if (acc.nameLastCoverId < 0 || nameLower > acc.nameLastCoverName) {
-                        acc.nameLastCoverName = nameLower
-                        acc.nameLastCoverId = fileId
-                        acc.nameLastCoverMime = mime
-                        acc.nameLastCoverPath = data
-                        acc.nameLastCoverSize = size
-                        acc.nameLastCoverDateModified = dateModified
-                    }
-                    // Track first/last by size
-                    if (size < acc.sizeFirstCoverSize) {
-                        acc.sizeFirstCoverSize = size
-                        acc.sizeFirstCoverId = fileId
-                        acc.sizeFirstCoverMime = mime
-                        acc.sizeFirstCoverPath = data
-                        acc.sizeFirstCoverDateModified = dateModified
-                    }
-                    if (size > acc.sizeLastCoverSize) {
-                        acc.sizeLastCoverSize = size
-                        acc.sizeLastCoverId = fileId
-                        acc.sizeLastCoverMime = mime
-                        acc.sizeLastCoverPath = data
-                        acc.sizeLastCoverDateModified = dateModified
-                    }
-                }
-
-                if (acc.coverMimeType.startsWith("video/") && isImage) {
-                    acc.coverId = fileId
-                    acc.coverMimeType = mime
-                    acc.coverPath = data
-                    acc.coverDateModified = dateModified
-                    acc.coverSize = size
-                    acc.coverThumbnailPath = null
+                    acc.hasImage = true
+                    acc.picker.consider(CoverCandidate(fileId, mime, data, name, size, dateModified, effectiveDate))
                 }
 
                 // Build search index (single pass, piggybacking on full MediaStore scan)
@@ -370,9 +314,9 @@ class AndroidMediaRepository(
             }
         }
 
-        // Build and persist the search index atomically
-        searchIndex.build(searchBuilder.build())
-        cacheDir?.let { searchIndex.saveToDisk(it) }
+        currentCoroutineContext().ensureActive()
+        val index = ScanIndex(SearchIndex().apply { build(searchBuilder.build()) })
+        snapshot.index = index
 
         // Phase 2: FileTreeWalk per folder —补漏未被 MediaStore 索引的文件
         for ((parentId, acc) in folderMap) {
@@ -382,51 +326,19 @@ class AndroidMediaRepository(
             if (unindexed.isEmpty()) continue
             acc.mediaCount += unindexed.size
             for (f in unindexed) {
-                if (f.isVideo) acc.hasVideo = true
-                if (!f.isVideo) {
+                currentCoroutineContext().ensureActive()
+                val syntheticId = f.absPath.hashCode().toLong() or Long.MIN_VALUE
+                val name = File(f.absPath).name
+                if (f.isVideo) {
+                    acc.hasVideo = true
+                } else {
                     acc.hasImage = true
-                    // Track cover strategy candidates for unindexed images
-                    val synthId = f.absPath.hashCode().toLong() or Long.MIN_VALUE
-                    val fDate = if (f.dateModified > 0) f.dateModified else 0L
-                    if (fDate < acc.earliestCoverDate) {
-                        acc.earliestCoverDate = fDate
-                        acc.earliestCoverId = synthId
-                        acc.earliestCoverMime = f.mime
-                        acc.earliestCoverPath = f.absPath
-                        acc.earliestCoverSize = f.size
-                    }
-                    if (fDate > acc.latestCoverDate) {
-                        acc.latestCoverDate = fDate
-                        acc.latestCoverId = synthId
-                        acc.latestCoverMime = f.mime
-                        acc.latestCoverPath = f.absPath
-                        acc.latestCoverSize = f.size
-                    }
-                    acc.randomCount++
-                    if (kotlin.random.Random.nextInt(acc.randomCount) == 0) {
-                        acc.randomCoverId = synthId
-                        acc.randomCoverMime = f.mime
-                        acc.randomCoverPath = f.absPath
-                        acc.randomCoverDate = fDate
-                        acc.randomCoverSize = f.size
-                    }
+                    acc.picker.consider(CoverCandidate(syntheticId, f.mime, f.absPath, name, f.size, f.dateModified))
                 }
-                // Update cover: prefer images over videos
-                if (acc.coverMimeType.startsWith("video/") && !f.isVideo) {
-                    acc.coverId = f.absPath.hashCode().toLong() or Long.MIN_VALUE // synthetic ID
-                    acc.coverMimeType = f.mime
-                    acc.coverPath = f.absPath
-                    acc.coverDateModified = f.dateModified
-                    acc.coverSize = f.size
-                    acc.coverThumbnailPath = null
-                }
-            }
-            // Add unindexed files to search index (synthetic negative IDs from path hash)
-            val syntheticEntries = unindexed.map { f ->
-                SearchableMediaEntry(
-                    id = f.absPath.hashCode().toLong() or Long.MIN_VALUE,
-                    name = File(f.absPath).name,
-                    nameLower = File(f.absPath).name.lowercase(),
+                index.append(SearchableMediaEntry(
+                    id = syntheticId,
+                    name = name,
+                    nameLower = name.lowercase(),
                     parentId = parentId,
                     mimeTypeCode = SearchIndex.mimeCodeFromMime(f.mime),
                     size = f.size,
@@ -435,68 +347,17 @@ class AndroidMediaRepository(
                     orientation = 0,
                     width = 0,
                     height = 0
-                )
-            }
-            searchIndex.upsert(syntheticEntries)
-        }
-
-        if (folderMap.isEmpty()) {
-            emit(emptyList())
-            allFoldersCache = emptyList()
-            return@flow
-        }
-
-        // Apply cover strategy: override acc.coverId with the candidate
-        // matching the user-chosen FolderCoverStrategy.
-        for ((_, acc) in folderMap) {
-            when (folderCoverStrategy) {
-                FolderCoverStrategy.LATEST -> {
-                    if (acc.latestCoverId >= 0) {
-                        acc.coverId = acc.latestCoverId
-                        acc.coverMimeType = acc.latestCoverMime
-                        acc.coverPath = acc.latestCoverPath
-                        acc.coverSize = acc.latestCoverSize
-                        acc.coverThumbnailPath = null
-                    }
-                }
-                FolderCoverStrategy.EARLIEST -> {
-                    if (acc.earliestCoverId >= 0) {
-                        acc.coverId = acc.earliestCoverId
-                        acc.coverMimeType = acc.earliestCoverMime
-                        acc.coverPath = acc.earliestCoverPath
-                        acc.coverSize = acc.earliestCoverSize
-                        acc.coverThumbnailPath = null
-                    }
-                }
-                FolderCoverStrategy.RANDOM -> {
-                    if (acc.randomCoverId >= 0) {
-                        acc.coverId = acc.randomCoverId
-                        acc.coverMimeType = acc.randomCoverMime
-                        acc.coverPath = acc.randomCoverPath
-                        acc.coverSize = acc.randomCoverSize
-                        acc.coverThumbnailPath = null
-                    }
-                }
-                FolderCoverStrategy.BY_SORT -> {
-                    val candidate = selectCoverBySort(acc, coverSortMode, coverSortOrder)
-                    if (candidate != null) {
-                        acc.coverId = candidate.id
-                        acc.coverMimeType = candidate.mime
-                        acc.coverPath = candidate.path
-                        acc.coverSize = candidate.size
-                        acc.coverDateModified = candidate.dateModified
-                        acc.coverThumbnailPath = null
-                    }
-                }
+                ))
             }
         }
 
         val folders = folderMap.values.map { acc ->
-            // Synthetic IDs (sign bit set) = unindexed files → use file:// URI
-            val coverUri = if (acc.coverId < 0) {
-                Uri.fromFile(File(acc.coverPath))
+            // Pure video folders still use the first MediaStore item in the original query order.
+            val cover = acc.picker.selectedOr(acc.firstMedia)
+            val coverUri = if (cover.id < 0) {
+                Uri.fromFile(File(cover.path))
             } else {
-                ContentUris.withAppendedId(unifiedUri, acc.coverId)
+                ContentUris.withAppendedId(unifiedUri, cover.id)
             }
             MediaFolder(
                 id = acc.parent,
@@ -506,22 +367,27 @@ class AndroidMediaRepository(
                 mediaCount = acc.mediaCount,
                 hasImages = acc.hasImage,
                 hasVideos = acc.hasVideo,
-                coverMimeType = acc.coverMimeType,
-                coverPath = acc.coverPath,
-                coverDateModified = acc.coverDateModified,
-                coverSize = acc.coverSize,
-                coverThumbnailPath = acc.coverThumbnailPath,
+                coverMimeType = cover.mime,
+                coverPath = cover.path,
+                coverDateModified = cover.dateModified,
+                coverSize = cover.size,
                 sortTimeSec = acc.maxDate
             )
         }.sortedWith(folderComparator(sortMode, sortOrder))
 
-        cacheDir?.let { FolderCache.saveFolders(it, folders, folderCoverStrategy = folderCoverStrategy.name, videoCoverStrategy = videoCoverStrategy.name) }
-        emit(folders)
-        allFoldersCache = folders
-        } finally {
-            isFolderScanRunning = false
+        currentCoroutineContext().ensureActive()
+        val complete = index.complete()
+        if (snapshot === scans.current) {
+            snapshot.index = ScanIndex(complete)
+            cacheDir?.let { complete.saveToDisk(it) }
+            currentCoroutineContext().ensureActive()
+            if (snapshot === scans.current) {
+                cacheDir?.let { FolderCache.saveFolders(it, folders, folderCoverStrategy.name, videoCoverStrategy.name) }
+                snapshot.folders = folders
+            }
         }
-    }.flowOn(Dispatchers.IO)
+        return folders
+    }
 
     // ─── 媒体列表（Hybrid: MediaStore → FileTreeWalk）───
 
@@ -541,8 +407,8 @@ class AndroidMediaRepository(
         // Phase 1: 立即发射全部 MediaStore 结果（含可能过期的条目），不做任何同步 IO
         emit(mediaStoreItems)
 
-        // 优先用 allFoldersCache 的 folderPath（不受 mediaType 过滤影响，且来自上次完整扫描）
-        val rootPath = allFoldersCache?.find { it.id == parentId }?.folderPath?.takeIf { it.isNotEmpty() }
+        // 优先用 仓库缓存的 folderPath（不受 mediaType 过滤影响，且来自上次完整扫描）
+        val rootPath = cachedFolders()?.find { it.id == parentId }?.folderPath?.takeIf { it.isNotEmpty() }
             ?: folderPath
         if (rootPath.isEmpty()) return@flow
 
@@ -590,20 +456,21 @@ class AndroidMediaRepository(
         }
 
         // Fast path: pure in-memory search using pre-built index
-        if (searchIndex.isBuilt) {
-            Log.d(TAG, "searchMedia: in-memory path (indexSize=${searchIndex.size})")
-            val matchingEntries = searchIndex.search(query)
+        val snapshot = scans.current
+        val index = snapshot.index
+        val matchingEntries = index.search(query)
+        if (matchingEntries != null) {
             if (matchingEntries.isEmpty()) {
                 emit(emptyList())
                 return@flow
             }
-            val hiddenParents = cachedHiddenParents
-            val visibleEntries = if (hiddenParents == null || hiddenParents.isEmpty()) {
+            val hiddenParents = getHiddenFolderParentIds(snapshot)
+            val visibleEntries = if (hiddenParents.isEmpty()) {
                 matchingEntries
             } else {
                 matchingEntries.filter { it.parentId !in hiddenParents }
             }
-            emit(searchIndex.toMediaItems(visibleEntries, unifiedUri))
+            emit(index.base.toMediaItems(visibleEntries, unifiedUri))
             return@flow
         }
 
@@ -617,12 +484,9 @@ class AndroidMediaRepository(
             MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            selection.append(" AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0")
-            selection.append(" AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0")
-        }
+        selection.append(mediaVisibilityClause(Build.VERSION.SDK_INT))
 
-        val hiddenParents = getHiddenFolderParentIds()
+        val hiddenParents = getHiddenFolderParentIds(snapshot)
         if (hiddenParents.isNotEmpty()) {
             val placeholders = hiddenParents.joinToString(",") { "?" }
             selection.append(" AND ${MediaStore.Files.FileColumns.PARENT} NOT IN ($placeholders)")
@@ -645,17 +509,9 @@ class AndroidMediaRepository(
             emit(emptyList())
             return@flow
         }
-        val cache = allFoldersCache
-        Log.d(TAG, "searchFolders: allFoldersCache=" + if (cache != null) "hit(" + cache!!.size + ")" else "miss--getAllFolders")
-        if (cache != null) {
-            emit(cache.filter { it.folderName.contains(trimmedQuery, ignoreCase = true) })
-        } else {
-            getAllFolders(SortMode.DATE, SortOrder.DESC, includeHidden = false).collect { folders ->
-                emit(folders.filter { folder ->
-                    folder.folderName.contains(trimmedQuery, ignoreCase = true)
-                })
-            }
-        }
+        // Wait for a current scan rather than collecting an empty flow or starting a duplicate.
+        val folders = scans.forSearch { scanFolders(it) }
+        emit(folders.filter { it.folderName.contains(trimmedQuery, ignoreCase = true) })
     }.flowOn(Dispatchers.IO)
 
     /**
@@ -676,6 +532,7 @@ class AndroidMediaRepository(
     // ─── 内部方法 ───
 
     override suspend fun rescanStaleFileTimes(folders: List<MediaFolder>): Int = withContext(Dispatchers.IO) {
+        val scanContext = currentCoroutineContext()
         var submitted = 0
         // 全局预算：整次手动刷新最多提交 MAX_SCAN_PER_MANUAL_REFRESH 个文件
         var budget = MAX_SCAN_PER_MANUAL_REFRESH
@@ -691,7 +548,7 @@ class AndroidMediaRepository(
                 rootPath = folder.folderPath,
                 mediaExtensions = ALL_MEDIA_EXTENSIONS,
                 excludedDirs = EXCLUDED_DIRS,
-                stat = OsFileStat::stat,
+                stat = { path -> scanContext.ensureActive(); OsFileStat.stat(path) },
                 maxDepth = 1
             )
             val claimed = submitRescan(findStaleTimePaths(dbTimes, files), budget)
@@ -731,27 +588,10 @@ class AndroidMediaRepository(
         sortOrder: SortOrder,
         mediaType: Int? = null
     ): Pair<List<MediaItem>, String> {
-        val baseSelection = if (mediaType != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                "${MediaStore.Files.FileColumns.PARENT} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0" +
-                    " AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0"
-            } else {
-                "${MediaStore.Files.FileColumns.PARENT} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
-            }
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                "${MediaStore.Files.FileColumns.PARENT} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)" +
-                    " AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0" +
-                    " AND ${MediaStore.Files.FileColumns.IS_TRASHED} = 0"
-            } else {
-                "${MediaStore.Files.FileColumns.PARENT} = ?" +
-                    " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)"
-            }
-        }
+        val typeFilter = if (mediaType != null) "= ?" else "IN (?, ?)"
+        val baseSelection = "${MediaStore.Files.FileColumns.PARENT} = ?" +
+            " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} $typeFilter" +
+            mediaVisibilityClause(Build.VERSION.SDK_INT)
 
         val selectionArgs = if (mediaType != null) {
             arrayOf(
@@ -766,24 +606,22 @@ class AndroidMediaRepository(
             )
         }
 
-        val sortCol = when (sortMode) {
-            SortMode.NAME -> MediaStore.Files.FileColumns.DISPLAY_NAME
-            SortMode.DATE -> MediaStore.Files.FileColumns.DATE_TAKEN
-            SortMode.SIZE -> MediaStore.Files.FileColumns.SIZE
-        }
         val direction = if (sortOrder == SortOrder.DESC) "DESC" else "ASC"
-
-        val cursor = contentResolver.query(
-            unifiedUri, fileProjection, baseSelection, selectionArgs, "$sortCol $direction"
-        )
-
+        val sqlOrder = when (sortMode) {
+            // Provider collations vary. Sort names once locally using the merge comparator.
+            SortMode.NAME -> null
+            SortMode.DATE -> "${MediaStore.Files.FileColumns.DATE_TAKEN} $direction"
+            SortMode.SIZE -> "${MediaStore.Files.FileColumns.SIZE} $direction"
+        }
+        val cursor = contentResolver.query(unifiedUri, fileProjection, baseSelection, selectionArgs, sqlOrder)
         val items = readMediaItemsFromCursor(cursor)
+        if (sortMode == SortMode.NAME) items.sortWith(mediaComparator(sortMode, sortOrder))
         val folderPath = items.firstOrNull()?.folderPath
             ?.substringBeforeLast("/") ?: ""
         return Pair(items, folderPath)
     }
 
-    private fun readMediaItemsFromCursor(cursor: android.database.Cursor?): List<MediaItem> {
+    private fun readMediaItemsFromCursor(cursor: android.database.Cursor?): MutableList<MediaItem> {
         val items = mutableListOf<MediaItem>()
         cursor?.use {
             val idCol = it.getColumnIndex(MediaStore.Files.FileColumns._ID)
@@ -864,18 +702,19 @@ class AndroidMediaRepository(
      * Subdirectory files are discovered when user opens the folder (getMediaByFolder Phase 2).
      * Skips files already known to MediaStore ([knownFilePaths]).
      */
-    private fun findUnindexedFilesLight(
+    private suspend fun findUnindexedFilesLight(
         rootPath: String,
         knownFilePaths: Set<String>
     ): List<UnindexedFileInfo> {
         val items = mutableListOf<UnindexedFileInfo>()
         try {
+            val scanContext = currentCoroutineContext()
             // 只扫直接子文件：maxDepth = 1（ADR-007 D6：单次 Os.stat，类型/大小/mtime 一次拿到）
             val files = MediaTreeScanner.scan(
                 rootPath = rootPath,
                 mediaExtensions = ALL_MEDIA_EXTENSIONS,
                 excludedDirs = EXCLUDED_DIRS,
-                stat = OsFileStat::stat,
+                stat = { path -> scanContext.ensureActive(); OsFileStat.stat(path) },
                 maxDepth = 1
             )
             for (info in files) {
@@ -1009,43 +848,25 @@ class AndroidMediaRepository(
         else -> "application/octet-stream"
     }
 
-    private fun mediaComparator(sortMode: SortMode, sortOrder: SortOrder): Comparator<MediaItem> {
-        val cmp: Comparator<MediaItem> = when (sortMode) {
-            SortMode.NAME -> compareBy { it.name.lowercase() }
-            SortMode.DATE -> compareByDescending { it.dateModified }
-            SortMode.SIZE -> compareByDescending { it.size }
-        }
-        return if (sortOrder == SortOrder.ASC) cmp.reversed() else cmp
-    }
-
     // --- .nomedia 检测 ---
 
-    private fun getHiddenFolderParentIds(): Set<Long> {
-        cachedHiddenParents?.let { return it }
-
-        val fileCached = cacheDir?.let { FolderCache.loadHiddenParents(it) }
-        if (fileCached != null && fileCached.isNotEmpty()) {
-            cachedHiddenParents = fileCached
-            return fileCached
+    // A disk-only list of parent IDs cannot detect .nomedia changes while the app was closed.
+    private suspend fun getHiddenFolderParentIds(snapshot: FolderScans.Snapshot): Set<Long> =
+        snapshot.hiddenLock.withLock {
+            snapshot.hidden ?: mutableSetOf<Long>().also { parents ->
+                for (root in getStorageRoots()) findNomediaFolders(root, parents)
+                snapshot.hidden = parents
+            }
         }
 
-        val hiddenParents = mutableSetOf<Long>()
-        val storageDirs = getStorageRoots()
-        for (root in storageDirs) {
-            findNomediaFolders(root, hiddenParents)
-        }
-        cachedHiddenParents = hiddenParents
-        cacheDir?.let { FolderCache.saveHiddenParents(it, hiddenParents) }
-        return hiddenParents
-    }
-
-    private fun findNomediaFolders(dir: File, result: MutableSet<Long>, depth: Int = 0) {
+    private suspend fun findNomediaFolders(dir: File, result: MutableSet<Long>, depth: Int = 0) {
+        currentCoroutineContext().ensureActive()
         if (depth > 12) return
         val files = dir.listFiles() ?: return
         var hasNomedia = false
 
         for (file in files) {
-            if (file.isFile && file.name == ".nomedia") {
+            if (file.name == ".nomedia" && file.isFile) {
                 hasNomedia = true
                 break
             }
@@ -1104,117 +925,13 @@ class AndroidMediaRepository(
         val parent: Long,
         val folderName: String,
         val folderPath: String,
-        var coverId: Long,
-        var coverMimeType: String,
-        var coverPath: String,
-        var coverDateModified: Long,
-        var coverSize: Long,
-        var coverThumbnailPath: String? = null,
-        var mediaCount: Int,
-        var maxDate: Long,
+        val firstMedia: CoverCandidate,
+        val picker: FolderCoverPicker,
+        var mediaCount: Int = 0,
+        var maxDate: Long = 0L,
         var hasImage: Boolean = false,
         var hasVideo: Boolean = false,
-        // Cover strategy candidates
-        var earliestCoverId: Long = -1L,
-        var earliestCoverDate: Long = Long.MAX_VALUE,
-        var earliestCoverMime: String = "",
-        var earliestCoverPath: String = "",
-        var earliestCoverSize: Long = 0L,
-        var latestCoverId: Long = -1L,
-        var latestCoverDate: Long = Long.MIN_VALUE,
-        var latestCoverMime: String = "",
-        var latestCoverPath: String = "",
-        var latestCoverSize: Long = 0L,
-        var randomCoverId: Long = -1L,
-        var randomCoverMime: String = "",
-        var randomCoverPath: String = "",
-        var randomCoverDate: Long = 0L,
-        var randomCoverSize: Long = 0L,
-        var randomCount: Int = 0,
-        // First/last by file name (for BY_SORT NAME mode)
-        var nameFirstCoverId: Long = -1L,
-        var nameFirstCoverMime: String = "",
-        var nameFirstCoverPath: String = "",
-        var nameFirstCoverSize: Long = 0L,
-        var nameFirstCoverDateModified: Long = 0L,
-        var nameFirstCoverName: String = "",
-        var nameLastCoverId: Long = -1L,
-        var nameLastCoverMime: String = "",
-        var nameLastCoverPath: String = "",
-        var nameLastCoverSize: Long = 0L,
-        var nameLastCoverDateModified: Long = 0L,
-        var nameLastCoverName: String = "",
-        // First/last by file size (for BY_SORT SIZE mode)
-        var sizeFirstCoverId: Long = -1L,
-        var sizeFirstCoverMime: String = "",
-        var sizeFirstCoverPath: String = "",
-        var sizeFirstCoverSize: Long = Long.MAX_VALUE,
-        var sizeFirstCoverDateModified: Long = 0L,
-        var sizeLastCoverId: Long = -1L,
-        var sizeLastCoverMime: String = "",
-        var sizeLastCoverPath: String = "",
-        var sizeLastCoverSize: Long = 0L,
-        var sizeLastCoverDateModified: Long = 0L
     )
-    private data class CoverCandidate(
-        val id: Long, val mime: String, val path: String,
-        val size: Long, val dateModified: Long
-    )
-
-    private fun selectCoverBySort(
-        acc: FolderAccumulator,
-        sortMode: SortMode,
-        sortOrder: SortOrder
-    ): CoverCandidate? {
-        return when (sortMode) {
-            SortMode.DATE -> {
-                if (sortOrder == SortOrder.DESC) {
-                    if (acc.latestCoverId >= 0) CoverCandidate(
-                        acc.latestCoverId, acc.latestCoverMime,
-                        acc.latestCoverPath, acc.latestCoverSize, 0L
-                    ) else null
-                } else {
-                    if (acc.earliestCoverId >= 0) CoverCandidate(
-                        acc.earliestCoverId, acc.earliestCoverMime,
-                        acc.earliestCoverPath, acc.earliestCoverSize, 0L
-                    ) else null
-                }
-            }
-            SortMode.NAME -> {
-                if (sortOrder == SortOrder.ASC) {
-                    if (acc.nameFirstCoverId >= 0) CoverCandidate(
-                        acc.nameFirstCoverId, acc.nameFirstCoverMime,
-                        acc.nameFirstCoverPath, acc.nameFirstCoverSize,
-                        acc.nameFirstCoverDateModified
-                    ) else null
-                } else {
-                    if (acc.nameLastCoverId >= 0) CoverCandidate(
-                        acc.nameLastCoverId, acc.nameLastCoverMime,
-                        acc.nameLastCoverPath, acc.nameLastCoverSize,
-                        acc.nameLastCoverDateModified
-                    ) else null
-                }
-            }
-            SortMode.SIZE -> {
-                if (sortOrder == SortOrder.ASC) {
-                    if (acc.sizeFirstCoverId >= 0) CoverCandidate(
-                        acc.sizeFirstCoverId, acc.sizeFirstCoverMime,
-                        acc.sizeFirstCoverPath, acc.sizeFirstCoverSize,
-                        acc.sizeFirstCoverDateModified
-                    ) else null
-                } else {
-                    if (acc.sizeLastCoverId >= 0) CoverCandidate(
-                        acc.sizeLastCoverId, acc.sizeLastCoverMime,
-                        acc.sizeLastCoverPath, acc.sizeLastCoverSize,
-                        acc.sizeLastCoverDateModified
-                    ) else null
-                }
-            }
-        }
-    }
-
-    /** 重置扫描锁，供 ViewModel 取消 Job 后调用 */
-    override fun resetFolderScanLock() { isFolderScanRunning = false }
 
     companion object {
         private const val TAG = "MediaRepo"

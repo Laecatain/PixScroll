@@ -7,7 +7,7 @@ import com.example.reader.data.repository.SortOrder
 /**
  * 文件夹"按日期"排序时使用的键。
  *
- * **与旧版完全一致**：只用媒体库时间（[MediaFolder.sortTimeSec] = max(拍摄时间, 修改时间)）。
+ * [MediaFolder.sortTimeSec] 取目录内媒体时间的最大值（秒）；每项优先使用拍摄时间，缺失时回退修改时间。
  * 文件时间被文件管理器改过时，由 MediaScanner 重扫让媒体库自己更新，
  * 排序逻辑本身不绕过媒体库。
  */

@@ -11,7 +11,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
-import com.example.reader.util.VideoCoverStrategy
+import coil.request.Parameters
+import com.example.reader.data.model.MediaItem
+
+/** Coil adds parameter values to its URI-based memory key, including the source revision. */
+internal fun MediaItem.videoFrameParameters(strategy: VideoCoverStrategy): Parameters =
+    Parameters.Builder()
+        .set("video_cover_strategy", strategy.name)
+        .set("video_revision", "$dateModified:$size")
+        .build()
+
+/** A previously backfilled path can refer to a different strategy or an evicted file. */
+internal fun ThumbnailManager.gridThumbnailTarget(item: MediaItem, strategy: VideoCoverStrategy): File? =
+    if (item.isVideo && item.folderPath.isNotBlank()) {
+        getThumbFile(item.folderPath, item.dateModified, item.size, strategy)
+    } else null
+
+internal fun File.isUsableThumbnail(): Boolean = isFile && length() > 0L
 
 /**
  * 视频缩略图管理器：L1 内存缓存 + L2 磁盘缓存。
@@ -56,13 +72,10 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
      * L1 内存缓存。
      * - 键 = MD5（与 L2 磁盘文件名一致，不含扩展名）
      * - 值 = RGB_565 Bitmap（显存占用减半）
-     * - 淘汰回调中自动 recycle()，防止 native 内存泄漏
+     * - 淘汰时不主动 recycle，避免与其他线程的读取及复制竞争。
      */
     private val memoryCache = object : LruCache<String, Bitmap>(MEMORY_CACHE_MAX_BYTES) {
         override fun sizeOf(key: String, bitmap: Bitmap): Int = bitmap.allocationByteCount
-        override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
-            oldValue.recycle()
-        }
     }
 
     // ══════════════════════════════════════════════════
@@ -78,8 +91,10 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
         strategy: VideoCoverStrategy = VideoCoverStrategy.EXACT_1S
     ): Bitmap? {
         val key = cacheKey(path, lastModified, size, strategy)
-        // 1. L1 内存命中
-        memoryCache.get(key)?.let { return it }
+        // 1. L1 内存命中：返回独立副本，避免调用方持有的 Bitmap 被 LRU 淘汰回调 recycle。
+        memoryCache.get(key)?.let { cached ->
+            return cached.copy(Bitmap.Config.RGB_565, false)
+        }
         // 2. L2 磁盘命中 → 解码并升温 L1
         val file = File(thumbDir, "$key.jpg")
         if (file.exists()) {
@@ -87,8 +102,10 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
             if (bitmap != null) {
                 val cached = bitmap.copy(Bitmap.Config.RGB_565, false)
                 if (cached != null) memoryCache.put(key, cached)
+                // The decoded bitmap already belongs to this caller; only its copy is shared.
+                return bitmap
             }
-            return bitmap
+            return null
         }
         return null
     }
@@ -117,18 +134,17 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
      * 自动写入 L2 磁盘 + L1 内存缓存。
      */
     fun save(bitmap: Bitmap, file: File): File? {
-        return try {
-            val scaled = scaleToMaxDimension(bitmap, THUMB_MAX_DIMENSION)
-            file.outputStream().use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, THUMB_QUALITY, out)
+        return ThumbnailFiles.save(file) {
+            try {
+                val scaled = scaleToMaxDimension(bitmap, THUMB_MAX_DIMENSION)
+                try {
+                    writeBitmap(scaled, file)
+                } finally {
+                    if (scaled !== bitmap) scaled.recycle()
+                }
+            } catch (_: Exception) {
+                null
             }
-            // L1 内存缓存：使用独立 RGB_565 副本，不持有调用方引用
-            val cached = scaled.copy(Bitmap.Config.RGB_565, false)
-            if (cached != null) memoryCache.put(file.nameWithoutExtension, cached)
-            if (scaled !== bitmap) scaled.recycle()
-            file
-        } catch (_: Exception) {
-            null
         }
     }
 
@@ -138,11 +154,15 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
      * 自动写入 L2 磁盘 + L1 内存缓存。
      */
     fun saveBitmap(bitmap: Bitmap, file: File): File? {
+        return ThumbnailFiles.save(file) { writeBitmap(bitmap, file) }
+    }
+
+    private fun writeBitmap(bitmap: Bitmap, file: File): File? {
         return try {
-            file.outputStream().use { out ->
+            val published = ThumbnailFiles.publish(file) { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, THUMB_QUALITY, out)
             }
-            // L1 内存缓存
+            if (!published) return null
             val cached = bitmap.copy(Bitmap.Config.RGB_565, false)
             if (cached != null) memoryCache.put(file.nameWithoutExtension, cached)
             file
@@ -162,15 +182,12 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
         strategy: VideoCoverStrategy = VideoCoverStrategy.EXACT_1S
     ): File? {
         return withContext(thumbDispatcher) {
-            val key = cacheKey(videoPath, dateModified, size, strategy)
-            // L1 命中直接返回
-            if (memoryCache.get(key) != null) {
-                return@withContext File(thumbDir, "$key.jpg")
+            val file = getThumbFile(videoPath, dateModified, size, strategy)
+            ThumbnailFiles.generate(file) {
+                // L1 may outlive its disk file after cache eviction.
+                memoryCache.get(file.nameWithoutExtension)?.let { writeBitmap(it, file) }
+                    ?: generateThumbnailSync(videoPath, file, strategy)
             }
-            if (File(thumbDir, "$key.jpg").exists()) {
-                return@withContext File(thumbDir, "$key.jpg")
-            }
-            generateThumbnailSync(videoPath, dateModified, size, strategy)
         }
     }
 
@@ -202,23 +219,18 @@ class ThumbnailManager internal constructor(private val thumbDir: File) {
      */
     private fun generateThumbnailSync(
         videoPath: String,
-        dateModified: Long,
-        size: Long,
-        strategy: VideoCoverStrategy = VideoCoverStrategy.EXACT_1S
+        file: File,
+        strategy: VideoCoverStrategy
     ): File? {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(videoPath)
             val bitmap = extractFrameScaled(retriever, strategy) ?: return null
-            val file = getThumbFile(videoPath, dateModified, size, strategy)
-            file.outputStream().use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, THUMB_QUALITY, out)
+            try {
+                writeBitmap(bitmap, file)
+            } finally {
+                bitmap.recycle()
             }
-            // L1 内存缓存
-            val cached = bitmap.copy(Bitmap.Config.RGB_565, false)
-            if (cached != null) memoryCache.put(file.nameWithoutExtension, cached)
-            bitmap.recycle()
-            file
         } catch (_: Exception) {
             null
         } finally {
