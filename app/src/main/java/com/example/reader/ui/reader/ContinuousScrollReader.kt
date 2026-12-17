@@ -86,7 +86,7 @@ fun ContinuousScrollReader(
     // derivedStateOf: pointerInput(Unit) 的 suspend block 只在首次 composition 启动，
     // 普通 val 会被冻结在首次值（false），导致放大后单指 pan 分支永不触发。
     // 这里用 derivedStateOf 让 isZoomed 跟着 scale 实时变化。
-    val isZoomed: Boolean by derivedStateOf { scale > 1f }
+    val isZoomed: Boolean by remember { derivedStateOf { scale > 1f } }
     val totalCount = mediaItems.size
     val safeInitial = initialIndex.coerceIn(0, (totalCount - 1).coerceAtLeast(0))
     val scope = rememberCoroutineScope()

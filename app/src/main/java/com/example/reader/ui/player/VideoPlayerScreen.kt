@@ -67,6 +67,7 @@ private fun shouldFallbackToMediaPlayer(error: PlaybackException): Boolean =
         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
     )
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun VideoPlayerScreen(
     videoUri: Uri,
@@ -357,29 +358,31 @@ fun VideoPlayerScreen(
 
     // ── 温控检测 ──
     var thermalStatus by remember { mutableIntStateOf(0) }
-    DisposableEffect(exoPlayer) {
-        val powerManager = context.getSystemService(android.content.Context.POWER_SERVICE)
-            as android.os.PowerManager
-        val thermalListener = object : android.os.PowerManager.OnThermalStatusChangedListener {
-            override fun onThermalStatusChanged(status: Int) {
-                thermalStatus = status
-                VideoPlayerFactory.updateThermalStatus(status)
-                if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
-                    if (exoPlayer.playbackParameters.speed > 1f) {
-                        exoPlayer.setPlaybackSpeed(1f)
-                        currentSpeed = 1f
-                        isLongPressing = false
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        DisposableEffect(exoPlayer) {
+            val powerManager = context.getSystemService(android.content.Context.POWER_SERVICE)
+                as android.os.PowerManager
+            val thermalListener = object : android.os.PowerManager.OnThermalStatusChangedListener {
+                override fun onThermalStatusChanged(status: Int) {
+                    thermalStatus = status
+                    VideoPlayerFactory.updateThermalStatus(status)
+                    if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
+                        if (exoPlayer.playbackParameters.speed > 1f) {
+                            exoPlayer.setPlaybackSpeed(1f)
+                            currentSpeed = 1f
+                            isLongPressing = false
+                        }
                     }
                 }
             }
-        }
-        try {
-            powerManager.addThermalStatusListener(thermalListener)
-        } catch (_: Throwable) { /* API < 29 */ }
-        onDispose {
             try {
-                powerManager.removeThermalStatusListener(thermalListener)
-            } catch (_: Throwable) {}
+                powerManager.addThermalStatusListener(thermalListener)
+            } catch (_: Throwable) { /* API < 29 */ }
+            onDispose {
+                try {
+                    powerManager.removeThermalStatusListener(thermalListener)
+                } catch (_: Throwable) {}
+            }
         }
     }
 

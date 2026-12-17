@@ -127,7 +127,7 @@ object OsFileStat {
         MediaFileStat(
             path = path,
             size = struct.st_size,
-            modifiedSec = struct.st_mtim.tv_sec,
+            modifiedSec = struct.st_mtime,
             isDirectory = type == OsConstants.S_IFDIR,
             isRegularFile = type == OsConstants.S_IFREG
         )

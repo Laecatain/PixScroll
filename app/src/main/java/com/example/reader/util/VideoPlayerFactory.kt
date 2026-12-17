@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 object VideoPlayerFactory {
     private const val TAG = "VideoPlayer"
 
