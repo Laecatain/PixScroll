@@ -4,6 +4,10 @@ import com.example.reader.data.classification.ClassificationLabel.*
 
 private val manualForms = setOf(ANIMATION, LIVE_ACTION, GAMEPLAY, CGI_3D, SCREEN_RECORDING, STREAM_CLIP, MUSIC_VIDEO)
 
+internal fun availableManualForms(
+    imported: Set<ClassificationLabel>, added: Set<ClassificationLabel>,
+): Set<ClassificationLabel> = immutableSet(manualForms.filterNot { it in imported || it in added })
+
 /** Both decisions follow the same owner through import, conflict resolution and restore. */
 internal class FixedLabelCorrection(
     excluded: Set<ClassificationLabel>,

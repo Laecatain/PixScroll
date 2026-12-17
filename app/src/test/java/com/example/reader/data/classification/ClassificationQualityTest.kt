@@ -1,6 +1,9 @@
 package com.example.reader.data.classification
 
 import com.example.reader.data.classification.ClassificationLabel.*
+import com.example.reader.data.classification.FixedLabelAction.Add
+import com.example.reader.data.classification.FixedLabelAction.Exclude
+import com.example.reader.data.classification.FixedLabelAction.Undo
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -27,7 +30,6 @@ class ClassificationQualityTest {
     private fun score(
         state: ClassificationState,
         omit: Map<Int, ClassificationLabel> = emptyMap(),
-        supplement: Map<Int, ClassificationLabel> = emptyMap(),
     ): Score {
         var correct = 0
         var extra = 0
@@ -37,7 +39,6 @@ class ClassificationQualityTest {
             val n = index + 1
             val labels = checkNotNull(state.classificationFor(id(n))).labels
             val predicted = labels.filterTo(mutableSetOf()) { it != UNKNOWN && it != omit[n] }
-            supplement[n]?.let { predicted.add(it) }
             correct += predicted.intersect(expected).size
             extra += (predicted - expected).size
             missed += (expected - predicted).size
@@ -46,9 +47,13 @@ class ClassificationQualityTest {
         return Score(correct, extra, missed, exact)
     }
 
-    @Test fun `semantic errors survive matching and exclusion fixes extras but cannot supply missing labels`() = runBlocking {
+    @Test fun `single video corrections can fix missed labels or introduce false positives until undone`() = runBlocking {
         val storage = ClassificationStorage(File(temp.root, "synthetic.json"))
         val repo = ClassificationRepository(storage)
+        suspend fun review(n: Int) = checkNotNull(repo.fixedLabelReview(id(n), inventory))
+        suspend fun change(review: FixedLabelReview, action: FixedLabelAction) = checkNotNull(
+            repo.changeFixedLabel(review, action, inventory, confirmUpgrade = action is Add && review.requiresUpgrade),
+        )
         suspend fun ingest() {
             val preview = report().use { repo.previewRows(it, inventory) }
             assertEquals(8, preview.matchedCount)
@@ -71,27 +76,36 @@ class ClassificationQualityTest {
         // Scripted, deliberately correct human actions. A real user can also make mistakes.
         for ((n, label) in mapOf(2 to ANIMATED_FRAME, 3 to ILLUSTRATION, 6 to ANIMATION, 7 to ILLUSTRATION)) {
             assertTrue(label in initial.classificationFor(id(n))!!.labels)
-            repo.setExcluded(id(n), label, true)
+            change(review(n), Exclude(label)).close()
         }
         assertTrue(repo.reviewOpenLabel(id(1), "纸伞", "油纸伞"))
         assertTrue(repo.reviewOpenLabel(id(2), "夜景", null))
         assertTrue(repo.reviewOpenLabel(id(6), "小地图", "小地图"))
         val corrected = storage.load()
         assertEquals(Score(11, 0, 1, 7), score(corrected))
-        // Test-only projection. A manual addition must affect just one identity.
-        assertEquals(Score(12, 0, 0, 8), score(corrected, supplement = mapOf(6 to GAMEPLAY)))
-        assertEquals(Score(11, 1, 1, 6), score(corrected, supplement = mapOf(7 to GAMEPLAY)))
-        assertEquals(Score(11, 0, 1, 7), score(storage.load()))
         assertEquals(setOf("油纸伞"), corrected.openLabelsFor(id(1)))
         assertTrue(corrected.pendingOpenLabelsFor(id(2)).isEmpty())
         assertTrue(corrected.openLabelsFor(id(2)).isEmpty())
         assertEquals(setOf("小地图"), corrected.openLabelsFor(id(6)))
         assertEquals(initial.classifications, corrected.classifications)
-        repo.setExcluded(id(3), GAME_HUD, true)
+        val mistaken = change(review(3), Exclude(GAME_HUD))
         assertEquals(Score(10, 0, 2, 6), score(storage.load()))
-        repo.setExcluded(id(3), GAME_HUD, false)
+        change(mistaken, Undo).close()
         assertTrue(corrected.matches(storage.load()))
         ingest()
         assertTrue(corrected.matches(storage.load()))
+
+        // Apply the same manual choice to the missing case, then to a different video by mistake.
+        for ((n, expected) in listOf(6 to Score(12, 0, 0, 8), 7 to Score(11, 1, 1, 6))) {
+            val added = change(review(n), Add(GAMEPLAY))
+            val saved = storage.load()
+            assertEquals(expected, score(saved))
+            assertEquals(listOf(id(n)), saved.corrections.filterValues { it.added.isNotEmpty() }.keys.toList())
+            assertEquals(initial.classifications, saved.classifications)
+            change(added, Undo).close()
+            val undone = storage.load()
+            assertTrue(corrected.updated(schemaVersion = 2).matches(undone))
+            assertEquals(Score(11, 0, 1, 7), score(undone))
+        }
     }
 }

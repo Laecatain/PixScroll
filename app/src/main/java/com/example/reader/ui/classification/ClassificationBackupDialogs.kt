@@ -145,7 +145,7 @@ internal fun ClassificationRestorePreviewDialog(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("备份存档 v${preview.archiveSchemaVersion} · 视频分类 ${preview.videoCount} 行，固定标签纠正 ${preview.correctionCount} 行，人物组纠正 ${preview.personCorrectionCount} 行，开放标签决定 ${preview.decisionCount} 行。")
                 if (preview.addedLabelCount > 0) {
-                    Text("将补入 ${preview.addedLabelCount} 个手动标签。本版可查看和筛选，暂不支持单独编辑。")
+                    Text("将补入 ${preview.addedLabelCount} 个手动标签。视频重新匹配后，可在「纠正标签」中查看和修改。")
                 }
                 if (preview.upgradesStorage) {
                     Text("恢复将把本机标签存档升级到 v2，旧版无法读取。建议先导出当前备份，再重新预检。", color = MaterialTheme.colorScheme.error)

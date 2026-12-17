@@ -159,11 +159,6 @@ class ClassificationRepository internal constructor(private val storage: Classif
         return withContext(Dispatchers.IO) { commitRows(preview, latest.map(MediaItem::inventoryRow)) }
     }
 
-    suspend fun setLabelExcluded(item: MediaItem, label: ClassificationLabel, excluded: Boolean) {
-        val identity = item.videoIdentity() ?: return
-        setExcluded(identity, label, excluded)
-    }
-
     suspend fun removePersonGroup(item: MediaItem, group: PersonGroup): Boolean =
         item.videoIdentity()?.let { removePersonGroup(it, group) } ?: false
 
@@ -246,6 +241,38 @@ class ClassificationRepository internal constructor(private val storage: Classif
     // Unlike import, review must never follow a stamp to a different URI.
     private fun VideoIdentity.visibleIn(inventory: List<InventoryRow>): Boolean =
         inventory.singleOrNull { it.mediaKey == mediaKey }?.identity() == this
+
+    internal suspend fun fixedLabelReview(
+        identity: VideoIdentity, inventory: List<InventoryRow>,
+    ): FixedLabelReview? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (!identity.visibleIn(inventory)) return@withLock null
+            loadLocked()
+            val current = state.value
+            if (current.classifications[identity.mediaKey]?.identity != identity) return@withLock null
+            FixedLabelReview(reviewOwner, revision, identity, current)
+        }
+    }
+
+    internal suspend fun changeFixedLabel(
+        review: FixedLabelReview, action: FixedLabelAction, inventory: List<InventoryRow>,
+        confirmUpgrade: Boolean = false,
+    ): FixedLabelReview? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (!review.isCurrent(reviewOwner, revision, state.value)) return@withLock null
+            if (!review.identity.visibleIn(inventory)) {
+                review.close()
+                return@withLock null
+            }
+            val (next, result) = review.plan(reviewOwner, revision, state.value, action, confirmUpgrade)
+                ?: return@withLock null
+            // Building the new maps can be expensive. Respect dismissal up to the synchronous save.
+            currentCoroutineContext().ensureActive()
+            if (!review.isCurrent(reviewOwner, revision, state.value)) return@withLock null
+            saveLocked(next)
+            result
+        }
+    }
 
     internal suspend fun openLabelReview(
         identity: VideoIdentity, inventory: List<InventoryRow>,
@@ -440,6 +467,10 @@ class ClassificationRepository internal constructor(private val storage: Classif
             previous.classifications == next.classifications && previous.corrections == next.corrections &&
             previous.personCorrections == next.personCorrections && previous.openLabelDecisions == next.openLabelDecisions
         ) return
+        saveLocked(next)
+    }
+
+    private fun saveLocked(next: ClassificationState) {
         storage.save(next)
         mutableState.value = next
         revision++

@@ -193,6 +193,7 @@ fun VideoClassificationScreen(
         inventory.mapNotNull { item -> saved.classificationFor(item)?.let { item to it } }
     }
     val labels = remember(rows) { rows.flatMap { it.second.labels }.distinct().sortedBy { it.displayName } }
+    val fixedNames = remember(labels, selected) { (labels + selected).mapTo(hashSetOf()) { openLabelKey(it.displayName) } }
     val groups = remember(rows) {
         rows.flatMap { it.second.personGroups }.distinct().sortedWith(compareBy({ it.reportId }, { it.localId }))
     }
@@ -238,7 +239,10 @@ fun VideoClassificationScreen(
                     items((openLabels.keys + selectedOpenLabels).toList()) { label ->
                         FilterChip(label in selectedOpenLabels, {
                             selectedOpenLabels = if (label in selectedOpenLabels) selectedOpenLabels - label else selectedOpenLabels + label
-                        }, { Text(openLabels[label] ?: label) })
+                        }, {
+                            val name = openLabels[label] ?: label
+                            Text(if (label in fixedNames) "$name（开放）" else name)
+                        })
                     }
                 }
             }
@@ -283,7 +287,14 @@ fun VideoClassificationScreen(
                 items(visible) { (item, classification) ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                         Text(item.name, style = MaterialTheme.typography.titleSmall)
-                        Text((classification.labels.map { it.displayName } + saved.openLabelsFor(item)).joinToString(" · "))
+                        val manual = saved.addedLabelsFor(item)
+                        val fixed = classification.labels.map {
+                            if (it in manual) "${it.displayName}（手动）" else it.displayName
+                        }
+                        val open = saved.openLabelsFor(item).map {
+                            if (openLabelKey(it) in fixedNames) "$it（开放）" else it
+                        }
+                        Text((fixed + open).joinToString(" · "))
                         if (correctingPeople && group != null && item.uri != null) {
                             val uri = item.uri
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -417,40 +428,36 @@ fun VideoClassificationScreen(
             } }, confirmButton = { TextButton(onClick = { mergingWith = null }) { Text("取消") } })
     }
     editing?.let { item ->
+        val unavailable = {
+            reviewingOpen = false
+            editing = null
+            selectedOpenLabels = emptySet()
+            group = null
+            selectedPeopleVideos = emptySet()
+            correctingPeople = false
+            message = "视频、权限或标签状态可能已变化，请刷新后重新打开。"
+        }
         if (reviewingOpen) {
             OpenLabelReviewDialog(
                 item, repository, media,
                 onInventory = { inventory = it },
                 onBack = { reviewingOpen = false },
-                onUnavailable = {
-                    reviewingOpen = false
-                    editing = null
-                    selectedOpenLabels = emptySet()
-                    group = null
-                    selectedPeopleVideos = emptySet()
-                    correctingPeople = false
-                    message = "视频、权限或标签状态可能已变化，请刷新后重新打开。"
-                },
+                onUnavailable = unavailable,
             )
         } else {
-            val excluded = saved.excludedLabelsFor(item)
-            val added = saved.addedLabelsFor(item)
-            val available = saved.classificationFor(item)?.labels.orEmpty() + excluded
-            AlertDialog(onDismissRequest = { editing = null }, title = { Text("纠正标签") },
-                text = { LazyColumn(Modifier.heightIn(max = 340.dp)) {
-                    item {
-                        TextButton(enabled = !busy, onClick = { reviewingOpen = true }) {
-                            Text("查看开放标签候选与已接受标签")
-                        }
-                    }
-                    items(available.sortedBy { it.displayName }) { label ->
-                        if (label in added) {
-                            Text("手动补充 · ${label.displayName}", modifier = Modifier.padding(12.dp))
-                        } else TextButton(enabled = !busy, onClick = {
-                            runOperation { repository.setLabelExcluded(item, label, label !in excluded) }
-                        }) { Text("${if (label in excluded) "恢复" else "排除"} ${label.displayName}") }
-                    }
-                } }, confirmButton = { TextButton(onClick = { editing = null }) { Text("完成") } })
+            key(item, repository, media) {
+                FixedLabelReviewDialog(
+                    item, repository, media, selected,
+                    onInventory = { inventory = it },
+                    onOpenLabels = { reviewingOpen = true },
+                    onBackupFirst = {
+                        editing = null
+                        saveBackup.launch(newClassificationBackupName())
+                    },
+                    onDismiss = { editing = null },
+                    onUnavailable = unavailable,
+                )
+            }
         }
     }
     capacityError?.let { reason ->
