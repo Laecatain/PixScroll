@@ -5,7 +5,8 @@ internal enum class ImportStatus { MATCHED, UNMATCHED, CONFLICT, DUPLICATE, SKIP
 internal data class ImportPlan(
     val matched: Map<String, VideoClassification>,
     val statuses: List<ImportStatus>,
-    val visualUpdates: Map<String, VisualUpdate> = emptyMap(),
+    // Reference the existing report rows by resolved URI, without copying hints into saved rows.
+    val matchedSources: Map<String, ReportRow> = emptyMap(),
     val contentChecks: Map<VideoIdentity, String> = emptyMap(),
     val groupUpdates: Set<String> = emptySet(),
 ) {
@@ -46,7 +47,7 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
     val targetCounts = resolutions.filterIsInstance<InventoryIndex.Match.Found>()
         .groupingBy { it.identity }.eachCount()
     val matched = linkedMapOf<String, VideoClassification>()
-    val visualUpdates = mutableMapOf<String, VisualUpdate>()
+    val matchedSources = mutableMapOf<String, ReportRow>()
     val contentChecks = linkedMapOf<VideoIdentity, String>()
     val groupUpdates = hashSetOf<String>()
     val statuses = ArrayList<ImportStatus>(report.rows.size)
@@ -65,7 +66,7 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
         }
         statuses += when (resolution) {
             is InventoryIndex.Match.Found -> {
-                visualUpdates[resolution.identity.mediaKey] = row.visualUpdate
+                matchedSources[resolution.identity.mediaKey] = row
                 row.phoneSha256?.let { contentChecks[resolution.identity] = it }
                 val scope = report.personScope
                 val groups = if (scope == null || row.groupIds == null) emptySet() else {
@@ -79,7 +80,7 @@ internal fun planImport(report: ClassificationReport, index: InventoryIndex): Im
             InventoryIndex.Match.Unmatched -> ImportStatus.UNMATCHED
         }
     }
-    return ImportPlan(matched, statuses, visualUpdates, contentChecks, groupUpdates)
+    return ImportPlan(matched, statuses, matchedSources, contentChecks, groupUpdates)
 }
 
 /** Re-key corrections only when there is a single proven current target and a single original owner. */

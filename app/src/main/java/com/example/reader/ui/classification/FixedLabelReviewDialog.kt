@@ -42,6 +42,7 @@ internal fun FixedLabelReviewDialog(
     onBackupFirst: () -> Unit,
     onDismiss: () -> Unit,
     onUnavailable: () -> Unit,
+    directoryHint: String? = null,
 ) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -173,7 +174,7 @@ internal fun FixedLabelReviewDialog(
         }
     }
     if (current != null && action != null) {
-        ConfirmFixedChange(current, action, busy, failure, ::back,
+        ConfirmFixedChange(current, action, busy, failure, ::back, directoryHint,
             onBackup = {
                 if (!busy && !closed && pending === action) {
                     close()
@@ -189,7 +190,7 @@ internal fun FixedLabelReviewDialog(
         title = { Text(if (choosing) "补充固定标签" else "纠正标签") },
         text = {
             Column {
-                Text(item.name, maxLines = 2, style = MaterialTheme.typography.titleSmall)
+                VideoReviewHeading(item.name, directoryHint)
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (current != null) {
@@ -285,6 +286,7 @@ private fun ConfirmFixedChange(
     busy: Boolean,
     failure: String?,
     cancel: () -> Unit,
+    directoryHint: String?,
     onBackup: () -> Unit,
     onConfirm: () -> Unit,
 ) {
@@ -305,7 +307,7 @@ private fun ConfirmFixedChange(
         onDismissRequest = { if (!busy) cancel() },
         title = { Text(if (upgrade) "升级并保存补标？" else "确认修改") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(review.identity.stamp.name, maxLines = 2, style = MaterialTheme.typography.titleSmall)
+            VideoReviewHeading(review.identity.stamp.name, directoryHint)
             Text(effect)
             if (upgrade) {
                 Text("首次补标会把存档升级到 v2，旧版无法读取。撤销补标不会降级。", color = MaterialTheme.colorScheme.error)

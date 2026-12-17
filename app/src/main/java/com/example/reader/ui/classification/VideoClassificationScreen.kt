@@ -16,9 +16,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -34,11 +36,14 @@ import com.example.reader.data.classification.ClassificationLabel
 import com.example.reader.data.classification.ClassificationRepository
 import com.example.reader.data.classification.ClassificationRestorePreview
 import com.example.reader.data.classification.PersonGroup
+import com.example.reader.data.classification.PersonGroupEdit
+import com.example.reader.data.classification.PersonGroupPreview
 import com.example.reader.data.classification.VideoIdentity
 import com.example.reader.data.classification.inventoryRow
 import com.example.reader.data.classification.verifiedItem
 import com.example.reader.data.model.MediaItem
 import com.example.reader.data.repository.MediaRepository
+import com.example.reader.util.PermissionHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -60,6 +65,8 @@ fun VideoClassificationScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var resumed by remember { mutableStateOf(false) }
     var inventory by remember { mutableStateOf(emptyList<MediaItem>()) }
+    var directoryHints by remember { mutableStateOf(emptyMap<String, String>()) }
+    var inventoryUnavailable by remember { mutableStateOf(false) }
     var inventoryVersion by remember { mutableLongStateOf(0L) }
     var needsRefresh by remember { mutableStateOf(true) }
     var savedLoaded by remember(repository) { mutableStateOf(false) }
@@ -79,6 +86,7 @@ fun VideoClassificationScreen(
     var reviewingOpen by remember { mutableStateOf(false) }
     var selectedPeopleVideos by remember { mutableStateOf(emptySet<VideoIdentity>()) }
     var mergingWith by remember { mutableStateOf<PersonGroup?>(null) }
+    var groupPreview by remember { mutableStateOf<PersonGroupPreview?>(null) }
     var selectedOpenLabels by remember { mutableStateOf(emptySet<String>()) }
     var selected by remember { mutableStateOf(emptySet<ClassificationLabel>()) }
     var group by remember { mutableStateOf<PersonGroup?>(null) }
@@ -114,6 +122,8 @@ fun VideoClassificationScreen(
 
     // Selected names can keep a chip visible even after its last classification is gone.
     fun clearTagSelections() {
+        query = ""
+        groupPreview = null
         selected = emptySet()
         group = null
         correctingPeople = false
@@ -131,7 +141,6 @@ fun VideoClassificationScreen(
         hashing = null
         fingerprintBatch = "1"
         clearTagSelections()
-        query = ""
         reset = false
         capacityError = null
         restorePreview = null
@@ -141,6 +150,8 @@ fun VideoClassificationScreen(
 
     fun clearInventory() {
         inventory = emptyList()
+        directoryHints = emptyMap()
+        groupPreview = null
         selectedPeopleVideos = emptySet()
         mergingWith = null
         fingerprintDialog = null
@@ -148,7 +159,7 @@ fun VideoClassificationScreen(
 
     fun invalidateInventory() {
         inventoryVersion++
-        if (mediaAction != null && resumed) message = "媒体库已变化，请核对最新结果后重试。"
+        if ((mediaAction != null || groupPreview != null) && resumed) message = "媒体库已变化，请核对最新结果后重试。"
         mediaAction?.cancel()
         clearInventory()
         needsRefresh = true
@@ -181,8 +192,15 @@ fun VideoClassificationScreen(
                 savedLoaded = true
             }
             val latest = media.classificationInventory()
+            val previous = inventory
+            val oldHints = directoryHints
+            val hints = withContext(Dispatchers.Default) {
+                if (latest == previous) oldHints else disambiguatedVideoNames(latest.map { it.folderPath })
+            }
             currentCoroutineContext().ensureActive()
             check(version == inventoryVersion)
+            directoryHints = hints
+            inventoryUnavailable = false
             inventory = latest
             // A picker result can arrive before the initial load after recreation.
             needsRefresh = !savedLoaded
@@ -192,6 +210,7 @@ fun VideoClassificationScreen(
         } catch (failure: Exception) {
             if (version == inventoryVersion) {
                 clearInventory()
+                inventoryUnavailable = true
                 needsRefresh = false
             }
             throw failure
@@ -287,7 +306,6 @@ fun VideoClassificationScreen(
         inventory.mapNotNull { item -> saved.classificationFor(item)?.let { item to it } }
     }
     val labels = remember(rows) { rows.flatMap { it.second.labels }.distinct().sortedBy { it.displayName } }
-    val fixedNames = remember(labels, selected) { (labels + selected).mapTo(hashSetOf()) { openLabelKey(it.displayName) } }
     val groups = remember(rows) {
         rows.flatMap { it.second.personGroups }.distinct().sortedWith(compareBy({ it.reportId }, { it.localId }))
     }
@@ -297,127 +315,188 @@ fun VideoClassificationScreen(
     val visible = remember(rows, saved, selected, selectedOpenLabels, group, query) {
         filterClassificationRows(rows, saved, selected, selectedOpenLabels, group, query)
     }
+    val filterCount = selected.size + selectedOpenLabels.size +
+        (if (group == null) 0 else 1) + (if (query.isBlank()) 0 else 1)
 
-    Scaffold(topBar = { TopAppBar(title = { Text("视频标签实验") }, navigationIcon = {
-        TextButton(onClick = onBack) { Text("返回") }
-    }) }) { padding ->
-        Column(Modifier.padding(padding).padding(horizontal = 12.dp)) {
-            Text("清单只含可验证的可见视频；加密备份还包含失联视频的纠错。导出含文件名、路径及标识，请选择可信位置。")
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(enabled = !busy, onClick = { saveBackup.launch(newClassificationBackupName()) }) { Text("导出备份") }
-                TextButton(enabled = !busy, onClick = { openBackup.launch(arrayOf("*/*")) }) { Text("恢复备份") }
-                TextButton(enabled = !busy, onClick = { export.launch("pixscroll-videos.json") }) { Text("导出清单") }
-                TextButton(enabled = !busy, onClick = {
-                    runOperation {
-                        val batches = repository.inventoryBatches(refreshInventory())
-                        if (batches.isEmpty()) message = "没有可验证的视频。" else fingerprintDialog = batches
-                    }
-                }) { Text("导出指纹清单") }
-                TextButton(enabled = !busy, onClick = { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }) { Text("预检结果") }
-                TextButton(enabled = !busy, onClick = { runOperation { refreshInventory(loadSaved = true) } }) { Text("刷新") }
-                TextButton(enabled = !busy, onClick = { reset = true }) { Text("清除数据") }
+    fun prepareGroupEdit(edit: PersonGroupEdit) {
+        val version = inventoryVersion
+        val base = saved
+        val snapshot = inventory
+        runOperation {
+            val plan = withContext(Dispatchers.Default) {
+                PersonGroupPreview.prepare(base, edit, snapshot.map(MediaItem::inventoryRow),
+                    visible.mapTo(hashSetOf()) { it.second.identity })
             }
+            if (!resumed || version != inventoryVersion || base !== repository.state.value) {
+                message = "视频或分组已变化，请重新选择。"
+            } else if (plan == null) {
+                message = if (edit is PersonGroupEdit.Split) "请选择组内一部分视频，并确认视频仍可访问。"
+                    else "无法核验分组成员，请刷新后重新选择。"
+            } else groupPreview = plan
+        }
+    }
+
+    val listState = rememberLazyListState()
+    val awayFromTop by remember { derivedStateOf {
+        listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
+    } }
+    Scaffold(topBar = {
+        Column {
+            TopAppBar(title = { Text("视频标签实验") }, navigationIcon = {
+                TextButton(onClick = onBack) { Text("返回") }
+            }, actions = {
+                if (awayFromTop) TextButton(onClick = { scope.launch { listState.scrollToItem(0) } }) {
+                    Text(if (correctingPeople) "回到纠错" else "回到筛选")
+                }
+            })
             if (busy || needsRefresh && editing == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-            message?.let { Text(it) }
-            OutlinedTextField(query, { query = it }, label = { Text("文件名") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth())
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                (labels + selected).distinct().forEach { label ->
-                    FilterChip(label in selected, { selected = if (label in selected) selected - label else selected + label },
-                        { Text(label.displayName) })
-                }
-            }
-            if (openLabels.isNotEmpty() || selectedOpenLabels.isNotEmpty()) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items((openLabels.keys + selectedOpenLabels).toList()) { label ->
-                        FilterChip(label in selectedOpenLabels, {
-                            selectedOpenLabels = if (label in selectedOpenLabels) selectedOpenLabels - label else selectedOpenLabels + label
-                        }, {
-                            val name = openLabels[label] ?: label
-                            Text(if (label in fixedNames) "$name（开放）" else name)
-                        })
-                    }
-                }
-            }
-            if (groups.isNotEmpty() || group != null) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(groups + listOfNotNull(group).filterNot { it in groups }) { candidate ->
-                        FilterChip(group == candidate, {
-                            group = candidate.takeUnless { it == group }
-                            selectedPeopleVideos = emptySet()
-                            mergingWith = null
-                        },
-                            { Text("${candidate.displayName} · ${candidate.reportId.toString().take(8)}") })
-                    }
-                }
-            }
-            group?.let { current ->
-                Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    TextButton(onClick = { correctingPeople = !correctingPeople; selectedPeopleVideos = emptySet() }) { Text("人物组纠错") }
-                    if (correctingPeople) {
-                        // Changing a filter can hide previously checked rows. Never move hidden videos.
-                        val canSplit = selectedPeopleVideos.isNotEmpty() && visible.any { (_, classification) ->
-                            classification.identity in selectedPeopleVideos
-                        }
-                        TextButton(enabled = !busy && canSplit, onClick = {
-                            val itemsToMove = visible.mapNotNullTo(hashSetOf()) { (_, classification) ->
-                                classification.identity.takeIf { it in selectedPeopleVideos }
+            message?.let { Text(it, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall) }
+        }
+    }) { padding ->
+        LazyColumn(Modifier.padding(padding).padding(horizontal = 12.dp).fillMaxSize(), state = listState) {
+            item {
+                Column {
+                    Text("清单含可见视频的文件名、路径和标识。加密备份包含全部本机分类及失联视频纠错。请保存到可信位置。",
+                        style = MaterialTheme.typography.bodySmall)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton(enabled = !busy, onClick = { saveBackup.launch(newClassificationBackupName()) }) { Text("导出备份") }
+                        TextButton(enabled = !busy, onClick = { openBackup.launch(arrayOf("*/*")) }) { Text("恢复备份") }
+                        TextButton(enabled = !busy, onClick = { export.launch("pixscroll-videos.json") }) { Text("导出清单") }
+                        TextButton(enabled = !busy, onClick = {
+                            runOperation {
+                                val batches = repository.inventoryBatches(refreshInventory())
+                                if (batches.isEmpty()) message = "没有可验证的视频。" else fingerprintDialog = batches
                             }
-                            runPeopleAction { latest ->
-                                message = if (repository.splitPersonGroup(current, itemsToMove, latest)) {
-                                    group = null; selectedPeopleVideos = emptySet(); "已拆分人物组。"
-                                } else "请选择组内一部分视频。"
-                            }
-                        }) { Text("拆分所选") }
-                        TextButton(enabled = !busy && groups.any { it != current }, onClick = { mergingWith = current }) { Text("合并到新组") }
+                        }) { Text("导出指纹清单") }
+                        TextButton(enabled = !busy, onClick = { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }) { Text("预检结果") }
+                        TextButton(enabled = !busy, onClick = { runOperation { refreshInventory(loadSaved = true) } }) { Text("刷新") }
+                        TextButton(enabled = !busy, onClick = { reset = true }) { Text("清除数据") }
                     }
-                }
-            }
-            Text("${visible.size} 个视频 · 自动标签及匿名人物组仅供参考")
-            LazyColumn(Modifier.weight(1f)) {
-                items(visible) { (item, classification) ->
-                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-                        Text(item.name, style = MaterialTheme.typography.titleSmall)
-                        val manual = saved.addedLabelsFor(item)
-                        val fixed = classification.labels.map {
-                            if (it in manual) "${it.displayName}（手动）" else it.displayName
-                        }
-                        val open = saved.openLabelsFor(item).map {
-                            if (openLabelKey(it) in fixedNames) "$it（开放）" else it
-                        }
-                        Text((fixed + open).joinToString(" · "))
-                        if (correctingPeople && group != null && item.uri != null) {
-                            val identity = classification.identity
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Checkbox(identity in selectedPeopleVideos, { checked ->
-                                    selectedPeopleVideos = if (checked) selectedPeopleVideos + identity else selectedPeopleVideos - identity
-                                }, enabled = !busy)
-                                TextButton(enabled = !busy, onClick = {
-                                    val currentGroup = group ?: return@TextButton
-                                    runPeopleAction { currentRows ->
-                                        message = if (repository.removePersonGroup(identity, currentGroup, currentRows)) {
-                                            "已移出人物组。"
-                                        } else "视频或分组已变化，未移出。"
-                                    }
-                                }) { Text("移出当前组") }
-                            }
-                        }
-                        Row {
-                            TextButton(enabled = !busy && item.uri != null, onClick = {
-                                runMediaAction { latest ->
-                                    val uri = withContext(Dispatchers.Default) {
-                                        classification.identity.verifiedItem(latest, MediaItem::inventoryRow)?.uri
-                                    }
-                                    currentCoroutineContext().ensureActive()
-                                    if (uri != null && resumed) onPlay(uri)
-                                    else message = "视频已变化或无法核验，未播放。"
+                    OutlinedTextField(query, { query = it }, label = { Text("按文件名筛选") }, enabled = !busy, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    if (labels.isNotEmpty() || selected.isNotEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("固定  ", style = MaterialTheme.typography.labelMedium)
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items((labels + selected).distinct()) { label ->
+                                    FilterChip(label in selected, { selected = if (label in selected) selected - label else selected + label },
+                                        { Text(label.displayName) }, enabled = !busy)
                                 }
-                            }) { Text("播放") }
-                            TextButton(enabled = !busy, onClick = { editing = item; reviewingOpen = false }) { Text("纠正标签") }
+                            }
                         }
                     }
-                    HorizontalDivider()
+                    if (openLabels.isNotEmpty() || selectedOpenLabels.isNotEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("开放  ", style = MaterialTheme.typography.labelMedium)
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items((openLabels.keys + selectedOpenLabels).toList()) { label ->
+                                    FilterChip(label in selectedOpenLabels, {
+                                        selectedOpenLabels = if (label in selectedOpenLabels) selectedOpenLabels - label else selectedOpenLabels + label
+                                    }, { Text(openLabels[label] ?: label) }, enabled = !busy)
+                                }
+                            }
+                        }
+                    }
+                    if (groups.isNotEmpty() || group != null) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(groups + listOfNotNull(group).filterNot { it in groups }) { candidate ->
+                                FilterChip(group == candidate, {
+                                    group = candidate.takeUnless { it == group }
+                                    correctingPeople = false
+                                    selectedPeopleVideos = emptySet()
+                                    mergingWith = null
+                                },
+                                    { Text(candidate.caption()) }, enabled = !busy)
+                            }
+                        }
+                    }
+                    group?.let { current ->
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            TextButton(enabled = !busy, onClick = { correctingPeople = !correctingPeople; selectedPeopleVideos = emptySet() }) {
+                                Text(if (correctingPeople) "结束纠错" else "人物组纠错")
+                            }
+                            if (correctingPeople) {
+                                // Changing a filter can hide previously checked rows. Never move hidden videos.
+                                val canSplit = selectedPeopleVideos.isNotEmpty() && visible.any { (_, classification) ->
+                                    classification.identity in selectedPeopleVideos
+                                }
+                                TextButton(enabled = !busy && canSplit, onClick = {
+                                    val itemsToMove = visible.mapNotNullTo(hashSetOf()) { (_, classification) ->
+                                        classification.identity.takeIf { it in selectedPeopleVideos }
+                                    }
+                                    prepareGroupEdit(PersonGroupEdit.Split(current, itemsToMove))
+                                }) { Text("拆分所选") }
+                                TextButton(enabled = !busy && groups.any { it != current }, onClick = { mergingWith = current }) { Text("合并到新组") }
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("已分类视频  ${visible.size} / ${rows.size}", style = MaterialTheme.typography.titleSmall)
+                            Text(if (filterCount > 0) "同时满足 $filterCount 项筛选条件" else "自动标签及匿名人物组仅供参考",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (filterCount > 0 || query.isNotEmpty()) {
+                            TextButton(enabled = !busy, onClick = { clearTagSelections() }) { Text("清除筛选") }
+                        }
+                    }
+                    if (visible.isEmpty() && !busy && !needsRefresh) {
+                        Text(classificationEmptyMessage(inventoryUnavailable, PermissionHelper.hasVideoPermission(context),
+                            inventory.isNotEmpty(), saved.classifications.isNotEmpty(), rows.isNotEmpty()),
+                            modifier = Modifier.padding(vertical = 12.dp))
+                    }
                 }
+            }
+            items(visible) { (item, classification) ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    VideoReviewHeading(item.name, directoryHints[item.folderPath])
+                    val manual = saved.addedLabelsFor(item)
+                    val imported = saved.classifications[classification.identity.mediaKey]?.labels.orEmpty()
+                    val fixed = classification.labels.map { label ->
+                        when {
+                            manual.isEmpty() -> label.displayName
+                            label !in manual -> "${label.displayName}（自动）"
+                            label in imported -> "${label.displayName}（自动＋手动）"
+                            else -> "${label.displayName}（手动）"
+                        }
+                    }
+                    val open = saved.openLabelsFor(classification.identity)
+                    if (fixed.isNotEmpty()) {
+                        val title = if (manual.isEmpty()) "固定（自动）" else "固定"
+                        Text("$title  ${fixed.joinToString(" · ")}")
+                    }
+                    if (open.isNotEmpty()) Text("开放（已接受）  ${open.joinToString(" · ")}")
+                    if (fixed.isEmpty() && open.isEmpty()) Text("暂无生效标签", style = MaterialTheme.typography.bodySmall)
+                    if (correctingPeople && group != null && item.uri != null) {
+                        val identity = classification.identity
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Checkbox(identity in selectedPeopleVideos, { checked ->
+                                selectedPeopleVideos = if (checked) selectedPeopleVideos + identity else selectedPeopleVideos - identity
+                            }, enabled = !busy)
+                            TextButton(enabled = !busy, onClick = {
+                                val currentGroup = group ?: return@TextButton
+                                prepareGroupEdit(PersonGroupEdit.Remove(currentGroup, identity))
+                            }) { Text("移出当前组") }
+                        }
+                    }
+                    Row {
+                        TextButton(enabled = !busy && item.uri != null, onClick = {
+                            runMediaAction { latest ->
+                                val uri = withContext(Dispatchers.Default) {
+                                    classification.identity.verifiedItem(latest, MediaItem::inventoryRow)?.uri
+                                }
+                                currentCoroutineContext().ensureActive()
+                                if (uri != null && resumed) onPlay(uri)
+                                else message = "视频已变化或无法核验，未播放。"
+                            }
+                        }) { Text("播放") }
+                        TextButton(enabled = !busy, onClick = { editing = item; reviewingOpen = false }) {
+                            val pending = saved.pendingOpenLabelsFor(classification.identity).size
+                            Text(if (pending > 0) "纠正标签 · $pending 个开放候选" else "纠正标签")
+                        }
+                    }
+                }
+                HorizontalDivider()
             }
         }
     }
@@ -441,7 +520,7 @@ fun VideoClassificationScreen(
                         val bytes = selectedRows.sumOf { it.stamp.size }
                         Text("本批 ${selectedRows.size} 个，共 ${android.text.format.Formatter.formatFileSize(LocalContext.current, bytes)}")
                         LazyColumn(Modifier.heightIn(max = 120.dp)) {
-                            items(selectedRows) { Text(it.stamp.path, style = MaterialTheme.typography.bodySmall) }
+                            items(selectedRows) { Text(safeVideoName(it.stamp.path), style = MaterialTheme.typography.bodySmall) }
                         }
                     }
                 }
@@ -491,6 +570,10 @@ fun VideoClassificationScreen(
                     if (report.capacityLimit != null) {
                         append("合并后超出容量：${report.capacityLimit.description}。无法保存，原有数据未变。")
                     } else if (canSave) {
+                        if (report.reviewVisualLabelCount > 0) {
+                            append("\n自动结果含 ${report.reviewVisualLabelCount} 个待复核的固定画面标签。")
+                            append("它们会参与筛选，已手动排除的除外。\n")
+                        }
                         append("仅更新匹配项，保留手动纠错。")
                         if (checks > 0) append("确认后将完整读取 $checks 个本机视频核对指纹；校验失败则整批不保存。")
                     }
@@ -517,16 +600,40 @@ fun VideoClassificationScreen(
                 items(groups.filterNot { it == source }) { target ->
                     TextButton(enabled = !busy, onClick = {
                         mergingWith = null
-                        runPeopleAction { latest ->
-                            message = if (repository.mergePersonGroups(setOf(source, target), latest)) {
-                                group = null; selectedPeopleVideos = emptySet(); "已合并为本机人物组。"
-                            } else "无法合并当前所选组。"
-                        }
-                    }) { Text("${target.displayName} · ${target.reportId.toString().take(8)}") }
+                        prepareGroupEdit(PersonGroupEdit.Merge(source, target))
+                    }) { Text(target.caption()) }
                 }
             } }, confirmButton = { TextButton(onClick = { mergingWith = null }) { Text("取消") } })
     }
+    groupPreview?.let { plan ->
+        PersonGroupConfirmation(plan, directoryHints, onCancel = { groupPreview = null }) {
+            if (groupPreview !== plan || busy) return@PersonGroupConfirmation
+            groupPreview = null
+            runPeopleAction { latest ->
+                if (repository.applyPersonGroupEdit(plan, latest)) {
+                    selectedPeopleVideos = emptySet()
+                    if (plan.edit !is PersonGroupEdit.Remove) {
+                        group = null
+                        correctingPeople = false
+                    }
+                    message = when (plan.edit) {
+                        is PersonGroupEdit.Remove -> "已移出人物组。"
+                        is PersonGroupEdit.Merge -> "已合并为本机人物组。"
+                        is PersonGroupEdit.Split -> "已拆分为两个本机人物组。"
+                    }
+                } else message = "分组成员或分类记录已变化，未保存。请重新选择。"
+            }
+        }
+    }
     editing?.let { item ->
+        val hint = remember(item) { directoryHints[item.folderPath] }
+        val onEditorInventory: (List<MediaItem>) -> Unit = { latest ->
+            // Never publish a changed file list with the previous list's directory hints.
+            if (inventory != latest) {
+                clearInventory()
+                needsRefresh = true
+            }
+        }
         val unavailable = {
             reviewingOpen = false
             editing = null
@@ -539,7 +646,8 @@ fun VideoClassificationScreen(
         if (reviewingOpen) {
             OpenLabelReviewDialog(
                 item, repository, media,
-                onInventory = { inventory = it },
+                directoryHint = hint,
+                onInventory = onEditorInventory,
                 onBack = { reviewingOpen = false },
                 onUnavailable = unavailable,
             )
@@ -547,7 +655,8 @@ fun VideoClassificationScreen(
             key(item, repository, media) {
                 FixedLabelReviewDialog(
                     item, repository, media, selected,
-                    onInventory = { inventory = it },
+                    directoryHint = hint,
+                    onInventory = onEditorInventory,
                     onOpenLabels = { reviewingOpen = true },
                     onBackupFirst = {
                         editing = null

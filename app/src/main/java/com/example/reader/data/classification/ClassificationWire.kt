@@ -59,6 +59,7 @@ internal fun readReport(input: InputStream): ClassificationReport {
 private class VisualFrames {
     var sampled: Long? = null
     var requested: Long? = null
+    var reviewVisualLabelCount = 0
     private var maxSupport = 0L
 
     fun support(count: Long) {
@@ -128,7 +129,8 @@ private fun ClassificationJson.reportRow(): ReportRow {
     return ReportRow(identity.key(), identity.stamp(), immutableSet(
         (labels ?: invalidClassification("Missing classification labels")) + visualLabels,
     ), groupIds, openTags, noFrames = visualStatus == "NO_FRAMES", visualUpdate = update,
-        desktopSha256 = desktopSha256, phoneSha256 = phoneSha256)
+        desktopSha256 = desktopSha256, phoneSha256 = phoneSha256,
+        reviewVisualLabelCount = frames.reviewVisualLabelCount)
 }
 
 internal fun ClassificationJson.readOpenTags(onSupport: (Long) -> Unit = {}): Set<OpenTag> {
@@ -161,15 +163,19 @@ private fun ClassificationJson.labelObjects(
 ): Set<ClassificationLabel> = uniqueArray(ClassificationLabel.entries.size) {
     var label: ClassificationLabel? = null
     var support = 1L // A visual tag implies at least one frame, even without an explicit count.
+    var review = false
     obj { field ->
         when {
             field == "id" -> label = ClassificationLabel.fromId(string(64))
             field == "supportFrames" && frames != null -> support = long()
+            field == "status" && frames != null -> review = matchesString("REVIEW")
             else -> skip()
         }
     }
     frames?.support(support)
-    label ?: invalidClassification("Missing label ID")
+    val fixed = label ?: invalidClassification("Missing label ID")
+    if (frames != null && review && fixed.isVisual) frames.reviewVisualLabelCount++
+    fixed
 }
 
 internal fun <T> ClassificationJson.uniqueArray(limit: Int, read: () -> T): Set<T> {

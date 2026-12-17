@@ -241,14 +241,81 @@ class ClassificationCorrectionsTest {
         }
     }
 
+    private suspend fun ClassificationRepository.confirm(
+        edit: PersonGroupEdit, inventory: List<InventoryRow>,
+    ): Boolean {
+        val shown = inventory.mapNotNullTo(hashSetOf()) { it.identity() }
+        val preview = PersonGroupPreview.prepare(state.value, edit, inventory, shown) ?: return false
+        return applyPersonGroupEdit(preview, inventory)
+    }
+
+    @Test fun `split confirms hidden remaining members and rejects a same size substitution or stale state`() = runBlocking {
+        val all = (1..4).map(::video)
+        val repo = repository()
+        repo.import(report(*all.map { row(it, FIRST) }.toTypedArray(), scoped = true), all)
+        val inventory = all.take(3)
+        val (a, b, c) = inventory.map { it.identity()!! }
+        val source = repo.groups(a).single()
+        val before = file.readBytes()
+        val state = repo.state.value
+        val shown = setOf(a)
+        val edit = PersonGroupEdit.Split(source, shown)
+        assertNull(PersonGroupPreview.prepare(state, PersonGroupEdit.Split(source, setOf(a, b)), inventory, shown))
+        val plan = checkNotNull(PersonGroupPreview.prepare(state, edit, inventory, shown))
+        assertEquals(3, plan.sourceCount)
+        assertEquals(2, plan.hiddenCount)
+        assertArrayEquals(before, file.readBytes())
+        assertFalse(repo.applyPersonGroupEdit(plan, listOf(all[0], all[1], all[3])))
+        assertFalse(repo.applyPersonGroupEdit(plan, all))
+        assertFalse(repo.applyPersonGroupEdit(plan, inventory + all[0]))
+        assertArrayEquals(before, file.readBytes())
+        repo.setExcluded(a, ClassificationLabel.STAGE, true)
+        assertFalse(repo.applyPersonGroupEdit(plan, inventory))
+        val fresh = checkNotNull(PersonGroupPreview.prepare(repo.state.value, edit, inventory, shown))
+        assertTrue(repo.applyPersonGroupEdit(fresh, inventory.reversed()))
+        assertFalse(repo.applyPersonGroupEdit(fresh, inventory))
+        assertEquals(repo.groups(c), repo.groups(b))
+        assertNotEquals(repo.groups(c), repo.groups(a))
+        assertEquals(setOf(source), repo.groups(all.last().identity()!!))
+    }
+
+    @Test fun `merge counts overlap once and removal confirms only the named video`() = runBlocking {
+        val inventory = (1..3).map(::video)
+        val (a, b, c) = inventory
+        val (aId, bId, cId) = inventory.map { it.identity()!! }
+        val repo = repository()
+        val shared = row(b, FIRST).replace("\"$FIRST\"", "\"$FIRST\",\"$SECOND\"")
+        repo.import(report(row(a, FIRST), shared, row(c, SECOND), scoped = true), inventory)
+        val first = repo.groups(aId).single()
+        val second = repo.groups(cId).single()
+        val state = repo.state.value
+        val remove = PersonGroupEdit.Remove(first, bId)
+        assertNull(PersonGroupPreview.prepare(state, remove, inventory, setOf(aId)))
+        val single = checkNotNull(PersonGroupPreview.prepare(state, remove, inventory, setOf(bId)))
+        assertEquals(1, single.totalCount)
+        assertFalse(repo.applyPersonGroupEdit(single, listOf(a, c)))
+        val plan = checkNotNull(PersonGroupPreview.prepare(state, PersonGroupEdit.Merge(first, second),
+            inventory, setOf(aId, bId)))
+        assertEquals(2, plan.sourceCount)
+        assertEquals(2, plan.targetCount)
+        assertEquals(1, plan.overlapCount)
+        assertEquals(3, plan.totalCount)
+        assertEquals(1, plan.hiddenCount)
+        assertFalse(repo.applyPersonGroupEdit(plan, listOf(a, b)))
+        assertTrue(repo.applyPersonGroupEdit(plan, inventory))
+        assertFalse(repo.applyPersonGroupEdit(single, inventory))
+        assertEquals(repo.groups(aId), repo.groups(cId))
+        assertEquals(repo.groups(aId), repo.groups(bId))
+    }
+
     @Test fun `person removal persists by fingerprint but not reused key`() = runBlocking {
         val original = video(1)
         val id = original.identity()!!
         val repo = repository()
         repo.import(report(row(original, FIRST), scoped = true), listOf(original))
         val group = repo.groups(id).single()
-        assertTrue(repo.removePersonGroup(id, group, listOf(original)))
-        assertFalse(repo.removePersonGroup(id, group, listOf(original)))
+        assertTrue(repo.confirm(PersonGroupEdit.Remove(group, id), listOf(original)))
+        assertFalse(repo.confirm(PersonGroupEdit.Remove(group, id), listOf(original)))
         val rekeyed = original.copy(mediaKey = "file:///Movies/clip1.mp4")
         val next = report(row(original, SECOND), scoped = true)
         repo.import(next, listOf(rekeyed))
@@ -279,14 +346,14 @@ class ClassificationCorrectionsTest {
             listOf(original, original.copy(isVideo = false)),
         )) {
             assertNull(id.verifiedItem(latest) { it })
-            assertFalse(repo.removePersonGroup(id, group, latest))
+            assertFalse(repo.confirm(PersonGroupEdit.Remove(group, id), latest))
             assertArrayEquals(before, file.readBytes())
             assertEquals(setOf(group), repo.groups(id))
         }
         val refreshed = original.copy(width = 1080)
         val latest = listOf(other, refreshed)
         assertTrue(id.verifiedItem(latest) { it } === refreshed)
-        assertTrue(repo.removePersonGroup(id, group, latest))
+        assertTrue(repo.confirm(PersonGroupEdit.Remove(group, id), latest))
         assertTrue(repository().also { it.load() }.groups(id).isEmpty())
     }
 
@@ -327,23 +394,23 @@ class ClassificationCorrectionsTest {
         val first = repo.groups(aId).single()
         val second = repo.groups(cId).single()
         assertNotEquals(first, second)
-        assertFalse(repo.mergePersonGroups(setOf(first), inventory))
-        assertFalse(repo.mergePersonGroups(setOf(first, second), listOf(a, b)))
-        assertFalse(repo.splitPersonGroup(first, setOf(aId), listOf(a)))
+        assertFalse(repo.confirm(PersonGroupEdit.Merge(first, first), inventory))
+        assertFalse(repo.confirm(PersonGroupEdit.Merge(first, second), listOf(a, b)))
+        assertFalse(repo.confirm(PersonGroupEdit.Split(first, setOf(aId)), listOf(a)))
         val before = file.readBytes()
         for (duplicate in listOf(a, a.copy(isVideo = false), a.copy(stamp = b.stamp))) {
-            assertFalse(repo.mergePersonGroups(setOf(first, second), inventory + duplicate))
-            assertFalse(repo.splitPersonGroup(first, setOf(aId), inventory + duplicate))
-            assertFalse(repo.splitPersonGroup(first, setOf(bId), inventory + duplicate))
+            assertFalse(repo.confirm(PersonGroupEdit.Merge(first, second), inventory + duplicate))
+            assertFalse(repo.confirm(PersonGroupEdit.Split(first, setOf(aId)), inventory + duplicate))
+            assertFalse(repo.confirm(PersonGroupEdit.Split(first, setOf(bId)), inventory + duplicate))
             assertArrayEquals(before, file.readBytes())
         }
-        assertTrue(repo.mergePersonGroups(setOf(first, second), inventory))
+        assertTrue(repo.confirm(PersonGroupEdit.Merge(first, second), inventory))
         val merged = repo.groups(aId).single()
         assertEquals(PersonGroup.LOCAL_GROUP, merged.localId)
         assertEquals(setOf(merged), repo.groups(cId))
-        assertFalse(repo.splitPersonGroup(merged, setOf(aId, bId, cId), inventory))
-        assertFalse(repo.splitPersonGroup(merged, setOf(cId, dId), inventory))
-        assertTrue(repo.splitPersonGroup(merged, setOf(cId), inventory))
+        assertFalse(repo.confirm(PersonGroupEdit.Split(merged, setOf(aId, bId, cId)), inventory))
+        assertFalse(repo.confirm(PersonGroupEdit.Split(merged, setOf(cId, dId)), inventory))
+        assertTrue(repo.confirm(PersonGroupEdit.Split(merged, setOf(cId)), inventory))
         val remaining = repo.groups(aId).single()
         val moved = repo.groups(cId).single()
         assertEquals(PersonGroup.LOCAL_GROUP, moved.localId)
@@ -369,7 +436,7 @@ class ClassificationCorrectionsTest {
         repo.import(report(row(a)), listOf(rotated, b))
         assertFalse(repo.state.value.classifications.containsKey(a.mediaKey))
         assertEquals(setOf(group), repo.groups(rotated.identity()!!))
-        assertFalse(repo.splitPersonGroup(group, setOf(rotated.identity()!!, b.identity()!!), listOf(rotated, b)))
+        assertFalse(repo.confirm(PersonGroupEdit.Split(group, setOf(rotated.identity()!!, b.identity()!!)), listOf(rotated, b)))
     }
 
     @Test fun `shared desktop fixture updates only valid rows and preserves multi-person corrections`() = runBlocking {
@@ -378,7 +445,7 @@ class ClassificationCorrectionsTest {
         val second = inventory[1].identity()!!
         val twoGroups = row(inventory[1], FIRST).replace("\"$FIRST\"", "\"$FIRST\",\"$SECOND\"")
         repo.import(report(twoGroups, scoped = true), inventory)
-        assertTrue(repo.removePersonGroup(second, repo.groups(second).single { it.localId == FIRST }, inventory))
+        assertTrue(repo.confirm(PersonGroupEdit.Remove(repo.groups(second).single { it.localId == FIRST }, second), inventory))
         val remaining = repo.groups(second).single()
         assertEquals(SECOND, remaining.localId)
         val preview = checkNotNull(ClassificationCorrectionsTest::class.java.getResourceAsStream("/classification/interop-v1.json")).use {

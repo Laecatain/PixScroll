@@ -58,7 +58,9 @@ class ClassificationParityTest {
         assertEquals(setOf("Hill"), repo.state.value.openLabelsFor(id))
         assertTrue(repo.reviewOpenLabel(id, "Mist", null))
         assertTrue(repo.reviewOpenLabel(id, "Hill", "Lake", acceptedOnly = true))
-        assertTrue(repo.removePersonGroup(id, repo.state.value.classificationFor(id)!!.personGroups.single(), listOf(original)))
+        val remove = PersonGroupEdit.Remove(repo.state.value.classificationFor(id)!!.personGroups.single(), id)
+        val plan = checkNotNull(PersonGroupPreview.prepare(repo.state.value, remove, listOf(original), setOf(id)))
+        assertTrue(repo.applyPersonGroupEdit(plan, listOf(original)))
         repo = reopen("edited")
         assertTrue(repo.state.value.pendingOpenLabelsFor(id).isEmpty())
 

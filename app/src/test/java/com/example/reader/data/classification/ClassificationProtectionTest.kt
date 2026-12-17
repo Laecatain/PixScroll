@@ -34,7 +34,7 @@ class ClassificationProtectionTest {
         append("}")
     }.byteInputStream()
 
-    private val evidence = """"tags":[{"id":"ILLUSTRATION"}],"openTags":[{"name":"Beach","supportFrames":1}]"""
+    private val evidence = """"tags":[{"id":"ILLUSTRATION","status":"REVIEW"}],"openTags":[{"name":"Beach","supportFrames":1}]"""
     private val partial = """{"status":"LIMITED_SAMPLE",$evidence}"""
 
     @Test fun `rule only and partial protect unknown v1 visuals and decisions across URI rotation`() = runBlocking {
@@ -46,6 +46,7 @@ class ClassificationProtectionTest {
             val target = inventory.single().identity()!!
             val preview = repo.previewRows(report(visual, scoped = visual == partial), inventory)
             assertEquals(1, preview.protectedVisualCount)
+            assertEquals(0, preview.reviewVisualLabelCount)
             assertNull(preview.capacityLimit)
             assertArrayEquals(bytes, file.readBytes())
             assertTrue(repo.state.value.classifications.isEmpty())
@@ -68,6 +69,7 @@ class ClassificationProtectionTest {
             val repo = ClassificationRepository(storage)
             val preview = repo.previewRows(report(visual, scoped = true), listOf(row))
             assertEquals(0, preview.protectedVisualCount)
+            assertEquals(1, preview.reviewVisualLabelCount)
             assertTrue(repo.applyRows(preview, listOf(row)))
             val saved = storage.load()
             val actual = saved.classifications.values.single()
@@ -75,6 +77,50 @@ class ClassificationProtectionTest {
             assertEquals("face-group-0002", actual.personGroups.single().localId)
             assertEquals(setOf("Beach"), saved.pendingOpenLabelsFor(id))
         }
+    }
+
+    @Test fun `protecting only person groups still counts newly adopted visual hints`() {
+        val prior = old.copy(labels = setOf(ClassificationLabel.HD), openTags = emptySet())
+        storage.save(ClassificationState(classifications = mapOf(id.mediaKey to prior)))
+        val repo = ClassificationRepository(storage)
+        val preview = repo.previewRows(report(partial, scoped = true), listOf(row))
+        assertEquals(1, preview.protectedVisualCount)
+        assertEquals(1, preview.reviewVisualLabelCount)
+    }
+
+    @Test fun `only exact fixed visual review hints on unique matched targets count and none persist`() = runBlocking {
+        val inventory = (1..4).map {
+            InventoryRow("test:$it", VideoStamp("$it.mp4", "/$it.mp4", 100, 1), true)
+        }
+        val tags = """{"status":"ANALYZED","tags":[
+            {"status":"REVIEW","id":"GAME_HUD"},{"id":"STAGE","status":"REVIEW"},
+            {"id":"TRAVEL","status":"REVIEW"},{"id":"WHITE_HAIR","status":"review"},
+            {"id":"MASK","status":null},{"id":"ARMOR","status":{"hint":"REVIEW"}},
+            {"id":"ILLUSTRATION","status":"SUGGESTED"},{"id":"SNOW","status":1},
+            {"id":"MECHA","status":"UNTRUSTED_METADATA"},{"id":"BEACH"}],
+            "openTags":[{"name":"Sky","supportFrames":1,"status":"REVIEW"}]}"""
+        fun entry(n: Int, key: String = "test:$n", visual: String = tags, size: Int = 100) =
+            """{"mediaKey":"$key","name":"$n.mp4","path":"/$n.mp4","size":$size,"dateModified":1,
+                "status":"REVIEW","labels":[{"id":"DANCE","status":"REVIEW"}],"visualAnalysis":$visual}"""
+        val rows = listOf(entry(1, key = "old:1"), entry(2), entry(2, key = "old:2"),
+            entry(3, visual = """{"status":"NO_FRAMES"}"""), entry(4, size = 99), entry(5))
+        val json = """{"schemaVersion":1,"results":[${rows.joinToString(",")}]}"""
+        val repo = ClassificationRepository(storage)
+        val preview = repo.previewRows(json.byteInputStream(), inventory)
+        assertEquals(1, preview.matchedCount)
+        assertEquals(2, preview.duplicateCount)
+        assertEquals(1, preview.skippedCount)
+        assertEquals(1, preview.conflictCount)
+        assertEquals(1, preview.unmatchedCount)
+        assertEquals(2, preview.reviewVisualLabelCount)
+        assertEquals(0, repo.previewRows(json.byteInputStream(), emptyList()).reviewVisualLabelCount)
+        assertFalse(file.exists())
+        assertTrue(repo.applyRows(preview, inventory))
+        val saved = storage.load().classifications.getValue("test:1")
+        assertEquals(11, saved.labels.size)
+        assertEquals(setOf(OpenTag("Sky", 1)), saved.openTags)
+        val text = file.readText()
+        assertFalse("REVIEW" in text || "UNTRUSTED_METADATA" in text || "status" in text)
     }
 
     @Test fun `contradictory frame counts fail preview before replacing earlier evidence`() {

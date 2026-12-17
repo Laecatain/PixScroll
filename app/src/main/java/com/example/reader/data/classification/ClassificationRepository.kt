@@ -159,78 +159,9 @@ class ClassificationRepository internal constructor(private val storage: Classif
         return withContext(Dispatchers.IO) { commitRows(preview, latest.map(MediaItem::inventoryRow)) }
     }
 
-    internal suspend fun removePersonGroup(
-        identity: VideoIdentity, group: PersonGroup, inventory: List<InventoryRow>,
-    ): Boolean = editState { current ->
-        if (!identity.visibleIn(inventory)) return@editState null
-        val groups = current.classificationFor(identity)?.personGroups ?: return@editState null
-        if (group !in groups) return@editState null
-        current.updated(personCorrections = current.personCorrections + (identity to immutableSet(groups - group)))
-    }
-
-    // Never silently collapse duplicate URIs or let a malformed second row hide a collision.
-    private fun uniqueMembers(inventory: List<InventoryRow>): Map<String, VideoIdentity?>? {
-        val byKey = hashMapOf<String, VideoIdentity?>()
-        for (row in inventory) {
-            val key = row.mediaKey ?: continue
-            if (key in byKey) return null
-            byKey[key] = row.identity()
-        }
-        return byKey
-    }
-
-    /** Replace selected groups' current memberships with a device-local group. No future reports join it. */
-    internal suspend fun mergePersonGroups(groups: Set<PersonGroup>, inventory: List<InventoryRow>): Boolean {
-        val selected = groups.toSet()
-        if (selected.size < 2) return false
-        return editState { current ->
-            val eligible = uniqueMembers(inventory) ?: return@editState null
-            val found = hashSetOf<PersonGroup>()
-            val local = PersonGroup.local()
-            val corrections = current.personCorrections.toMutableMap()
-            for (entry in current.classifications.values) {
-                if (eligible[entry.identity.mediaKey] != entry.identity) continue
-                val effective = current.personCorrections[entry.identity] ?: entry.personGroups
-                val removed = effective.filter { it in selected }
-                if (removed.isNotEmpty()) {
-                    found += removed
-                    corrections[entry.identity] = immutableSet(effective - selected + local)
-                }
-            }
-            if (found != selected) null else current.updated(personCorrections = corrections)
-        }
-    }
-
-    /** Move the selected subset of a group's videos to a new device-local group. */
-    internal suspend fun splitPersonGroup(
-        group: PersonGroup, identities: Set<VideoIdentity>, inventory: List<InventoryRow>,
-    ): Boolean {
-        val moving = identities.toSet()
-        if (moving.isEmpty()) return false
-        return editState { current ->
-            val eligible = uniqueMembers(inventory) ?: return@editState null
-            val local = PersonGroup.local()
-            val corrections = current.personCorrections.toMutableMap()
-            for (identity in moving) {
-                if (eligible[identity.mediaKey] != identity) return@editState null
-                val groups = current.classificationFor(identity)?.personGroups ?: return@editState null
-                if (group !in groups) return@editState null
-                corrections[identity] = immutableSet(groups - group + local)
-            }
-            val remaining = PersonGroup.local()
-            var hasRemaining = false
-            for (entry in current.classifications.values) {
-                if (entry.identity in moving || eligible[entry.identity.mediaKey] != entry.identity) continue
-                val groups = current.personCorrections[entry.identity] ?: entry.personGroups
-                if (group in groups) {
-                    // Both sides become local membership; neither can pick up future candidates.
-                    corrections[entry.identity] = immutableSet(groups - group + remaining)
-                    hasRemaining = true
-                }
-            }
-            if (hasRemaining) current.updated(personCorrections = corrections) else null
-        }
-    }
+    internal suspend fun applyPersonGroupEdit(
+        preview: PersonGroupPreview, inventory: List<InventoryRow>,
+    ): Boolean = editState { current -> preview.applyTo(current, inventory) }
 
     /** A stale review must never fall back to editing an accepted label with the same name. */
     suspend fun reviewOpenLabel(item: MediaItem, candidate: String, acceptedName: String?): Boolean =
@@ -382,7 +313,8 @@ class ClassificationRepository internal constructor(private val storage: Classif
             checkClassificationCapacity(merged.state)
             null
         } catch (e: ClassificationCapacityException) { e.limit }
-        return ClassificationImportPreview(previewOwner, report, plan, merged.protectedCount, limit)
+        return ClassificationImportPreview(previewOwner, report, plan, merged.protectedCount, limit,
+            reviewVisualLabelCount = merged.reviewVisualLabelCount)
     }
 
     /** Metadata-only callers have no authority to bypass content verification. */
@@ -406,7 +338,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
             true
         }
 
-    private data class Merge(val state: ClassificationState, val protectedCount: Int)
+    private data class Merge(val state: ClassificationState, val protectedCount: Int, val reviewVisualLabelCount: Int)
 
     private fun merge(
         current: ClassificationState, plan: ImportPlan, index: InventoryIndex,
@@ -418,11 +350,14 @@ class ClassificationRepository internal constructor(private val storage: Classif
         }.groupBy({ it.first }, { it.second })
         val retiredKeys = hashSetOf<String>()
         var protectedCount = 0
+        var reviewVisualLabelCount = 0
         val updates = plan.matched.mapValues { (key, next) ->
+            val source = plan.matchedSources.getValue(key)
+            reviewVisualLabelCount += source.reviewVisualLabelCount
             val prior = current.classifications[key]?.takeIf { it.identity == next.identity }
                 ?: priorByTarget[next.identity]?.singleOrNull() ?: return@mapValues next
             if (prior.identity.mediaKey != key) retiredKeys += prior.identity.mediaKey
-            val mode = plan.visualUpdates.getValue(key)
+            val mode = source.visualUpdate
             val protectGroups = mode == VisualUpdate.PARTIAL && prior.personGroups.isNotEmpty()
             val groups = if (key !in plan.groupUpdates || protectGroups) prior.personGroups else next.personGroups
             // v1 does not persist provenance or frame quality. Only the independent visual IDs
@@ -430,6 +365,8 @@ class ClassificationRepository internal constructor(private val storage: Classif
             val protectVisual = mode != VisualUpdate.REPLACE &&
                 (prior.openTags.isNotEmpty() || prior.labels.any { it.isVisual })
             if (protectVisual || protectGroups) protectedCount++
+            // Preserving only the old person groups does not discard the incoming visual tags.
+            if (protectVisual) reviewVisualLabelCount -= source.reviewVisualLabelCount
             if (protectVisual) next.copy(
                 labels = immutableSet(next.labels.filterNot { it.isVisual } + prior.labels.filter { it.isVisual }),
                 openTags = prior.openTags,
@@ -441,7 +378,7 @@ class ClassificationRepository internal constructor(private val storage: Classif
             corrections = rekeyCorrections(current.corrections, index, plan.matched),
             personCorrections = rekeyCorrections(current.personCorrections, index, plan.matched),
             openLabelDecisions = rekeyCorrections(current.openLabelDecisions, index, plan.matched),
-        ), protectedCount)
+        ), protectedCount, reviewVisualLabelCount)
     }
 
     internal suspend fun setExcluded(identity: VideoIdentity, label: ClassificationLabel, excluded: Boolean) =
@@ -471,12 +408,14 @@ class ClassificationRepository internal constructor(private val storage: Classif
         }
     }
 
-    private fun updateLocked(next: ClassificationState) {
+    private suspend fun updateLocked(next: ClassificationState) {
         val previous = state.value
         if (previous.schemaVersion == next.schemaVersion &&
             previous.classifications == next.classifications && previous.corrections == next.corrections &&
             previous.personCorrections == next.personCorrections && previous.openLabelDecisions == next.openLabelDecisions
         ) return
+        // Comparing a large archive may outlive the page or the media snapshot.
+        currentCoroutineContext().ensureActive()
         saveLocked(next)
     }
 

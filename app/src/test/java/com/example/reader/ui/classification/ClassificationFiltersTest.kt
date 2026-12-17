@@ -11,9 +11,23 @@ import com.example.reader.data.classification.VideoStamp
 import com.example.reader.data.model.MediaItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ClassificationFiltersTest {
+    @Test fun `empty states distinguish access loading and filters without claiming stored records are gone`() {
+        fun reason(unavailable: Boolean = false, permission: Boolean = true, videos: Boolean = true,
+                   saved: Boolean = true, matches: Boolean = false) =
+            classificationEmptyMessage(unavailable, permission, videos, saved, matches)
+        assertTrue(reason(permission = false, videos = false).contains("权限"))
+        assertTrue(reason(unavailable = true).contains("无法读取"))
+        assertTrue(reason(videos = false).contains("没有可核验"))
+        assertTrue(reason(saved = false).contains("尚未导入"))
+        assertTrue(reason().contains("已有分类"))
+        // Android can expose some accessible videos even without full video access.
+        assertTrue(reason(permission = false, matches = true).contains("清除筛选"))
+    }
+
     @Test fun `filters preserve order and respect edits, rejected aliases and explicit empty groups`() {
         val group = PersonGroup.local()
         val ids = listOf("C", "A", "B").map { VideoIdentity(it, VideoStamp("$it.mp4", "/$it.mp4", 1, 1)) }

@@ -43,6 +43,7 @@ internal fun OpenLabelReviewDialog(
     onInventory: (List<MediaItem>) -> Unit,
     onBack: () -> Unit,
     onUnavailable: () -> Unit,
+    directoryHint: String? = null,
 ) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -142,7 +143,7 @@ internal fun OpenLabelReviewDialog(
     val edit = editor
     val confirm = confirmation
     if (current != null && edit != null) {
-        EditOpenLabelDialog(current, edit, busy, error, ::submit, ::cancelEdit, media, repository) {
+        EditOpenLabelDialog(current, edit, busy, error, ::submit, ::cancelEdit, media, repository, directoryHint) {
             val job = currentCoroutineContext().job
             work = job
             try {
@@ -159,7 +160,8 @@ internal fun OpenLabelReviewDialog(
     if (confirm != null) {
         val undo = confirm == OpenLabelAction.Undo
         AlertDialog(onDismissRequest = ::cancelEdit, title = { Text(if (undo) "撤销本次？" else "退回待审？") },
-            text = { Column {
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+                VideoReviewHeading(item.name, directoryHint)
                 Text("这会移除该视频最后一条开放标签决定。以后恢复旧备份时，可能重新带回该视频的决定。")
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             } },
@@ -173,6 +175,7 @@ internal fun OpenLabelReviewDialog(
         onDismissRequest = { if (!busy) onBack() },
         title = { Text("开放标签") },
         text = { Column {
+            VideoReviewHeading(item.name, directoryHint)
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (current != null) LazyColumn(Modifier.heightIn(max = 360.dp)) {
@@ -227,6 +230,7 @@ private fun EditOpenLabelDialog(
     cancel: () -> Unit,
     media: MediaRepository,
     repository: ClassificationRepository,
+    directoryHint: String?,
     lookup: suspend () -> OpenLabelLookup?,
 ) {
     var name by remember(editor) { mutableStateOf(editor.source) }
@@ -283,6 +287,7 @@ private fun EditOpenLabelDialog(
     val sources = review.decisions.filter { it.acceptedName?.let(::openLabelKey) == key }
     AlertDialog(onDismissRequest = cancel, title = { Text(if (editor.accepted) "编辑已接受标签" else "审核候选") },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            VideoReviewHeading(review.identity.stamp.name, directoryHint)
             Text("原名：${editor.source}")
             if (editor.accepted && sources.size > 1) {
                 Text("改名或移除会同时影响 ${sources.size} 条来源：${sources.joinToString("、") { it.candidate }}")

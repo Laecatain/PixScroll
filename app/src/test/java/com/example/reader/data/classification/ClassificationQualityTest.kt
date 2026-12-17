@@ -54,14 +54,15 @@ class ClassificationQualityTest {
         suspend fun change(review: FixedLabelReview, action: FixedLabelAction) = checkNotNull(
             repo.changeFixedLabel(review, action, inventory, confirmUpgrade = action is Add && review.requiresUpgrade),
         )
-        suspend fun ingest() {
+        suspend fun ingest(expectedReviewTags: Int) {
             val preview = report().use { repo.previewRows(it, inventory) }
             assertEquals(8, preview.matchedCount)
             assertEquals(1, preview.skippedCount)
             assertEquals(0, preview.conflictCount)
+            assertEquals(expectedReviewTags, preview.reviewVisualLabelCount)
             assertTrue(repo.applyRows(preview, inventory))
         }
-        ingest()
+        ingest(expectedReviewTags = 4)
         val initial = storage.load()
         assertNull(initial.classificationFor(id(9)))
         assertEquals(setOf(1, 8), (1..8).filter { UNKNOWN in initial.classificationFor(id(it))!!.labels }.toSet())
@@ -92,7 +93,8 @@ class ClassificationQualityTest {
         assertEquals(Score(10, 0, 2, 6), score(storage.load()))
         change(mistaken, Undo).close()
         assertTrue(corrected.matches(storage.load()))
-        ingest()
+        // The partial analysis on video 7 now keeps the existing visual evidence.
+        ingest(expectedReviewTags = 3)
         assertTrue(corrected.matches(storage.load()))
 
         // Apply the same manual choice to the missing case, then to a different video by mistake.

@@ -18,6 +18,12 @@ object PermissionHelper {
             listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
 
+    fun hasVideoPermission(context: Context): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
+        return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
     fun hasAllPermissions(context: Context): Boolean {
         return requiredPermissions.all {
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED

@@ -130,6 +130,8 @@ class ClassificationImportPreview internal constructor(
     internal val plan: ImportPlan,
     val protectedVisualCount: Int = 0,
     val capacityLimit: ClassificationLimit? = null,
+    /** Count adopted fixed visual tags marked REVIEW, not videos or pending open labels. */
+    val reviewVisualLabelCount: Int = 0,
 ) {
     val reportId: UUID? get() = report.personScope
     val totalCount: Int get() = report.rows.size
@@ -200,5 +202,6 @@ internal data class ReportRow(
     val visualUpdate: VisualUpdate = VisualUpdate.ABSENT,
     val desktopSha256: String? = null,
     val phoneSha256: String? = null,
+    val reviewVisualLabelCount: Int = 0,
 )
 internal data class ClassificationReport(val personScope: UUID?, val rows: List<ReportRow>)

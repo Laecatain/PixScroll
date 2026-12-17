@@ -85,6 +85,14 @@ internal class ClassificationJson(input: InputStream) {
         return if (ch == 'n'.code) { literal("null"); null } else string()
     }
 
+    /** Read a previously ignored hint without rejecting legacy values of another JSON type. */
+    fun matchesString(expected: String): Boolean {
+        whitespace()
+        if (ch == '"'.code) return string() == expected
+        skip()
+        return false
+    }
+
     fun string(max: Int = MAX_STRING): String {
         expect('"')
         val value = StringBuilder()
