@@ -16,12 +16,13 @@
 
 <p align="right"><a href="README_EN.md">English</a></p>
 
-<!-- TODO: 替换为截图/GIF -->
-<!-- <p>
-  <img src="screenshots/folder_list.png" width="180" />
-  <img src="screenshots/reader.png" width="180" />
-  <img src="screenshots/video_player.png" width="180" />
-</p> -->
+<p>
+  <img src="screenshots/pixscroll-home.png" width="220" alt="PixScroll 文件夹首页真实界面" />
+  <img src="screenshots/pixscroll-grid.png" width="220" alt="PixScroll 图片网格真实界面" />
+  <img src="screenshots/pixscroll-reader.png" width="220" alt="PixScroll 阅读器真实界面" />
+</p>
+
+> 上图为 PixScroll v1.5.1 在 Android 14 模拟器中的真实界面截图。图片内容是专门生成的无隐私演示素材，不来自个人图库。
 
 [<img src="https://img.shields.io/badge/⬇_下载_APK_(GitHub)-181717?style=for-the-badge&logo=github&logoColor=white" height="48">](https://github.com/Laecatain/PixScroll/releases/latest)
 

@@ -16,12 +16,13 @@
 
 <p align="right"><a href="README.md">中文</a></p>
 
-<!-- TODO: Replace with screenshots/GIF -->
-<!-- <p>
-  <img src="screenshots/folder_list.png" width="180" />
-  <img src="screenshots/reader.png" width="180" />
-  <img src="screenshots/video_player.png" width="180" />
-</p> -->
+<p>
+  <img src="screenshots/pixscroll-home.png" width="220" alt="PixScroll folder home screen" />
+  <img src="screenshots/pixscroll-grid.png" width="220" alt="PixScroll image grid" />
+  <img src="screenshots/pixscroll-reader.png" width="220" alt="PixScroll reader screen" />
+</p>
+
+> These are real PixScroll v1.5.1 screens captured on an Android 14 emulator. The media is synthetic demo artwork created for this project and contains no personal content.
 
 [<img src="https://img.shields.io/badge/⬇_Download_APK_(GitHub)-181717?style=for-the-badge&logo=github&logoColor=white" height="48">](https://github.com/Laecatain/PixScroll/releases/latest)
 
